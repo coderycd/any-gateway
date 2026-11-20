@@ -1,0 +1,108 @@
+{
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "upstream": {
+    "baseUrl": "https://anyrouter.top/v1",
+    "apiKey": "sk-在这里填你的Any Key",
+    "apiKeys": [],
+    "keyRouting": null,
+    "keyCooldownMs": 60000,
+    "keyMaxCooldownMs": 600000,
+    "proxy": "",
+    "anthropicBeta": "",
+    "streamify": true
+  },
+  "model": {
+    "default": "gpt-6-astra",
+    "anthropicDefault": "claude-fable-5-2",
+    "anthropicForce": "claude-fable-5-2",
+    "force": "",
+    "cooldownMs": 20000,
+    "maxCooldownMs": 300000,
+    "fallback": [],
+    "anthropicFallback": [],
+    "aliases": {},
+    "contextWindows": {}
+  },
+  "log": {
+    "dir": "./logs",
+    "level": "info",
+    "dumpBodies": false,
+    "jsonl": true
+  },
+  "retry": {
+    "maxAttempts": 6,
+    "rateLimitMaxAttempts": 2,
+    "maxElapsedMs": 60000,
+    "networkRecoveryMs": 60000,
+    "sameRequest": { "maxElapsedMs": 600000, "cooldownMs": 60000, "ttlMs": 1800000, "maxEntries": 1000 },
+    "anthropicMinAttemptMs": 30000,
+    "anthropicRotateOnUnavailable": false,
+    "preserveEncryptedHistory": true,
+    "networkMaxAttempts": 2,
+    "rotateOnNetworkError": false,
+    "channelMaxAttempts": 3,
+    "channelDelayMs": 400,
+    "circuitBreaker": { "threshold": 3, "cooldownMs": 15000 },
+    "statuses": [408, 409, 429, 500, 502, 503, 504, 520, 522, 524],
+    "baseDelayMs": 700,
+    "maxDelayMs": 20000,
+    "rotateSession": true,
+    "rotatePromptCacheKey": true,
+    "cooldownMs": 180000,
+    "anthropicZombieMaxAttempts": 1
+  },
+  "startup": {
+    "check": true,
+    "diagnose": true
+  },
+  "session": {
+    "persistAffinity": true
+  },
+  "timeout": {
+    "headersMs": 180000,
+    "firstEventMs": 120000,
+    "anthropicHeadersMs": 300000,
+    "anthropicFirstEventMs": 300000,
+    "idleMs": 300000,
+    "collectMs": 600000,
+    "auxiliaryMs": 120000,
+    "clientGraceMs": 1000
+  },
+  "compact": {
+    "stripEncryptedOn400": true,
+    "onlyCompaction": true,
+    "maxStripRetries": 1,
+    "stripHistoryThinking": false,
+    "stripHistoryThresholdBytes": 900000,
+    "minMaxTokens": 8192,
+    "minSummaryChars": 200,
+    "tuneEffort": false
+  },
+  "advise": {
+    "enabled": true,
+    "contextRatio": 0.8,
+    "hardContextRatio": 0.95,
+    "repeatMs": 120000
+  },
+  "preflight": {
+    "enabled": false,
+    "minBodyBytes": 200000,
+    "maxTokens": 1,
+    "ttlMs": 15000,
+    "timeoutMs": 20000
+  },
+  "image": {
+    "enabled": true,
+    "thresholdBytes": 1200000,
+    "anthropicThresholdBytes": 400000,
+    "maxDimension": 1568,
+    "quality": 72
+  },
+  "reasoning": {
+    "log": true,
+    "warnOnDowngrade": true
+  }
+}

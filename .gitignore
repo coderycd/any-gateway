@@ -1,0 +1,5 @@
+# 本地配置与日志不入库
+config.json
+config.json.*
+logs/
+node_modules/
