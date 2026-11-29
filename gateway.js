@@ -686,10 +686,12 @@ async function proxy(req, res, url) {
       ...requestBudgets.recovery(budgetEntry) }) };
   requestPolicies.set(res, policy);
   res.once('close', () => requestBudgets.release(budgetEntry));
-  // Unknown old ciphertext retains the historical primary key assumption.
-  // Enabling partitions cannot make its origin become the new pool's first key.
-  const protectedKeyId = preserveRoute ? (binding && binding.keyId) || (keyPools.shared.entries[0] && keyPools.shared.entries[0].id) || callerKeyId : '';
-  const protectedKey = preserveRoute ? keys.byId(protectedKeyId) : null;
+  // Prefer the last accepted key (or the historical primary for an unknown session).
+  // If it left this pool, pin a replacement for this request and let the upstream validate the history.
+  const originalKeyId = binding?.keyId || keyPools.shared.entries[0]?.id || callerKeyId;
+  let protectedKey = preserveRoute ? keys.byId(originalKeyId) : null;
+  const replacementRoute = preserveRoute && !protectedKey && (keys.size > 0 || originalKeyId !== callerKeyId);
+  if (replacementRoute) protectedKey = keys.peekNext(null, mkey(modelName)) || keys.entries[0];
   let sessionId = sessions.resolve(clientSession, { preserve: preserveRoute });
   if (isAnth && json && sessionId !== clientSession) {
     if (T.rotateAnthropicSession(json, sessionId)) bodyBuf = Buffer.from(JSON.stringify(json));
@@ -710,7 +712,7 @@ async function proxy(req, res, url) {
     proto: isAnth ? 'anthropic' : undefined,
     session: short(sessionId),
     encryptedItems: historyState.encryptedItems || undefined,
-    affinity: preserveRoute ? (binding ? 'confirmed' : 'original-unconfirmed') : undefined,
+    affinity: preserveRoute ? (replacementRoute ? 'replacement-unconfirmed' : binding ? 'confirmed' : 'original-unconfirmed') : undefined,
     maxOutputTokens: json && json.max_output_tokens !== undefined ? json.max_output_tokens : undefined,
     clientSession: clientSession && clientSession !== sessionId ? short(clientSession) : undefined,
     compact: isCompact || undefined,
@@ -741,15 +743,6 @@ async function proxy(req, res, url) {
     stats.failed++;
     return finishFail(res, { ...budgetEntry.pausedFailure, pause, errorOrigin: 'gateway', failureFromPreviousRequest: true },
       { id, attempts: 0, attemptLog: [], startedAt, summary, sessionId, clientSession, dumpReq, isAnth });
-  }
-
-  if (preserveRoute && ((binding && ((keys.size > 0 && !protectedKey) || (keys.size === 0 && binding.keyId !== callerKeyId))) ||
-      (keyPools.isolated && !protectedKey))) {
-    stats.total++;
-    stats.failed++;
-    log.error(id, '加密历史的原 API Key 不在当前客户端的可用池中，无法安全切换', { session: short(sessionId) });
-    return sendSynthetic(res, 400, '当前会话的加密历史绑定或原路由使用的 API Key 不在该客户端的可用池中。恢复原 key 分配，或在原路由压缩/导出上下文后新建会话。',
-      { attempts: 0, id, code: 'encrypted_history_key_unavailable' }, isAnth);
   }
 
   // 熔断期内直接拒绝，别让客户端再等 20 多秒
@@ -1017,7 +1010,7 @@ async function proxy(req, res, url) {
     }
 
     // 本轮用哪把 key：429 之后 cursor 已经挪走，这里自然换到下一把
-    const keyEntry = keys.pick(mkey(modelName), preserveRoute ? protectedKeyId : undefined);
+    const keyEntry = keys.pick(mkey(modelName), protectedKey?.id);
 
     const overrides = {};
     if (keyEntry) {
@@ -1265,6 +1258,7 @@ async function proxy(req, res, url) {
     if (encrypted400) {
       const canStrip =
         cfg.compact.stripEncryptedOn400 &&
+        !replacementRoute &&
         (!preserveRoute || historyState.encryptedSummaries === 0) &&
         stripUsed < cfg.compact.maxStripRetries &&
         (!cfg.compact.onlyCompaction || isCompact);
@@ -1290,7 +1284,7 @@ async function proxy(req, res, url) {
           key: keyEntry ? keyEntry.label : undefined,
           session: short(sessionId),
           compact: isCompact,
-          why: preserveRoute && historyState.encryptedSummaries > 0
+          why: replacementRoute ? '替代 key 尚未验证，保留原加密历史' : preserveRoute && historyState.encryptedSummaries > 0
             ? '加密压缩摘要承载了先前历史，不能自动删除'
             : !cfg.compact.stripEncryptedOn400
             ? 'compact.stripEncryptedOn400=false'

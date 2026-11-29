@@ -249,23 +249,27 @@ test('isolated key pools with an empty assignment never fall back to client or s
   assert.equal(gw.requests.length, 0);
 });
 
-test('isolated key pools reject incompatible encrypted history and retain new bindings on restart', async (t) => {
+test('encrypted history uses the assigned pool after repartitioning and retains the accepted key on restart', async (t) => {
   const gw = await fixture(t, (res, req) => success(res, req.body));
   await (await gw.post()).text();
   await gw.restart('sk-bad-key', { upstream: { keyRouting: isolatedRouting } });
   const encrypted = { input: [{ type: 'reasoning', encrypted_content: 'opaque', summary: [] }] };
   for (const session of ['client-session', 'unknown-old-session']) {
-    const rejected = await gw.post(encrypted, { headers: { session_id: session } });
-    assert.equal(rejected.status, 400);
-    assert.equal((await rejected.json()).error.code, 'encrypted_history_key_unavailable');
+    const response = await gw.post(encrypted, { headers: { session_id: session, 'x-api-key': 'sk-bad-key' } });
+    assert.equal(response.status, 200);
+    await response.text();
+    const last = gw.requests.at(-1);
+    assert.equal(last.headers.authorization, 'Bearer sk-good-key');
+    assert.equal(last.headers['x-api-key'], undefined);
+    assert.equal(last.headers.session_id, session);
+    assert.deepEqual(last.body.input, encrypted.input);
   }
-  assert.equal(gw.requests.length, 1, 'old ciphertext must not be submitted to the second key');
-  await (await gw.post({}, { headers: { session_id: 'fresh-session' } })).text();
-  await gw.restart();
-  const resumed = await gw.post(encrypted, { headers: { session_id: 'fresh-session' } });
+  // Restore the shared pool with the old key first. The accepted replacement must still win.
+  await gw.restart('sk-bad-key', { upstream: { keyRouting: null } });
+  const resumed = await gw.post(encrypted);
   assert.equal(resumed.status, 200);
   await resumed.text();
-  assert.ok(gw.requests.slice(1).every((req) => req.headers.authorization === 'Bearer sk-good-key'));
+  assert.equal(gw.requests.at(-1).headers.authorization, 'Bearer sk-good-key');
 });
 
 test('isolated key pools use the Claude assignment for optional channel probes too', async (t) => {
@@ -609,16 +613,26 @@ test('an unsuccessful retry candidate cannot replace the last accepted route for
   assert.equal(gw.requests.at(-1).headers.authorization, 'Bearer sk-bad-key');
 });
 
-test('removing the bound key returns an actionable error without sending history to a different key', async (t) => {
-  const gw = await fixture(t, (res, req) => success(res, req.body));
-  const prime = await gw.post();
-  assert.equal(prime.status, 200);
-  await prime.text();
+test('a replacement key rejected by the upstream preserves history and the last accepted binding', async (t) => {
+  const gw = await fixture(t, (res, req) => {
+    if (hasCipher(req.body)) jsonError(res, invalidCipher, 400);
+    else success(res, req.body);
+  });
+  await (await gw.post()).text();
+  const saved = gw.affinity();
   await gw.restart('sk-good-key', { upstream: { apiKeys: ['sk-good-key'] } });
-  const response = await gw.post({ input: encryptedInput() });
-  assert.equal(response.status, 400);
-  assert.equal((await response.json()).error.code, 'encrypted_history_key_unavailable');
-  assert.equal(gw.requests.length, 1);
+  const input = encryptedInput();
+  for (const path of ['/v1/responses', '/v1/responses/compact']) {
+    const response = await gw.post({ input }, { path });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, 'invalid_encrypted_content');
+    const last = gw.requests.at(-1);
+    assert.equal(last.headers.authorization, 'Bearer sk-good-key');
+    assert.equal(last.headers.session_id, 'client-session');
+    assert.deepEqual(last.body.input, input);
+  }
+  assert.equal(gw.requests.length, 3);
+  assert.deepEqual(gw.affinity(), saved);
 });
 
 test('an encrypted compaction item in ordinary Responses history is preserved on 400', async (t) => {

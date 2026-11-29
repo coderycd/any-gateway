@@ -437,7 +437,7 @@ node gateway.js --keys sk-aaa,sk-bbb
 - 有更多 key 时可以分配为 `{ "anthropic": [1, 3], "openai": [2, 4] }`，各自池内轮换。
 - 两个数组必须都配置；序号重复、越界或跨池共用会拒绝启动。空数组表示未分配，请求返回 `503 client_key_pool_empty`，不会透传客户端 key 作为兜底。
 - `/__gateway/health` 和 `/__gateway/stats` 返回 `keyRouting`，各 key 的 `protocol` 标明所属池；`--check` 和启动日志也显示分配。
-- 已有 Codex 加密历史仍要求原 key。若原 key 被分配给 Claude，会返回 `400 encrypted_history_key_unavailable`；恢复原分配，或新开 Codex 会话。未知来源的旧加密历史也不会直接提交给新池中的 key。
+- 已有 Codex 加密历史优先沿用原 key。原 key 已移出 Codex 池时，网关用当前池中的一把 key 携带原会话和密文请求上游。上游接受后才更新绑定。若返回 `invalid_encrypted_content`，可恢复原 key 分配后重试。
 - 环境变量、`--key` 和 `--keys` 会影响最终 key 顺序；改动后用 `--check` 核对序号。
 
 ### 3d. 429 的两种成因必须分开：否则会死锁
@@ -885,7 +885,7 @@ DNS 或网络不通，同上，优先查代理。
 | `retry.networkRecoveryMs` | 60000 | 首次连接故障后的单次恢复窗口；不续期，受请求总预算约束；0 禁用 |
 | `retry.anthropicMinAttemptMs` | 30000 | Claude 重试所需的最低剩余时间；结合至少 3 个近期样本的有界中位数，不足时保留当前错误 |
 | `retry.anthropicRotateOnUnavailable` | false | Claude 普通 Service Unavailable 是否触发 key / 会话切换；默认保留路由，真实配额限流仍按原策略处理 |
-| `retry.preserveEncryptedHistory` | true | reasoning、加密压缩摘要及服务器端历史引用保持原 key / 会话，禁用自动跨路由与模型降级 |
+| `retry.preserveEncryptedHistory` | true | reasoning、加密压缩摘要及服务器端历史引用保留会话并优先沿用原 key，原 key 移出池时尝试池内替代 key |
 | `retry.networkMaxAttempts` | 2 | 网络层故障（DNS/TLS/连接被拒）单独限次，换号救不了网络 |
 | `retry.rotateOnNetworkError` | false | 网络故障是否也换会话 ID |
 | `retry.channelMaxAttempts` | 3 | 本次请求的渠道失败尝试上限；保持原路由时不代表换了多个账号 |
@@ -950,8 +950,8 @@ DNS 或网络不通，同上，优先查代理。
 等待超过预算就直接返回 429。纯文本请求仍可切换。
 失败的重试候选不会覆盖已接受的绑定；有效 Responses 输出的绑定保存在
 `logs/session-affinity.json`，重启后可恢复，key 用 SHA-256 指纹识别。
-首次升级前的旧历史若没有绑定记录，网关只能保留客户端原会话和配置中的主 key，
-无法从密文本身推断来源；仍报 400 时应恢复原路由，或导出任务进度后新建会话。
+旧历史缺少绑定记录时，网关保留客户端原会话，优先尝试配置中的主 key。原绑定 key 或主 key 已移出当前池时，
+网关在本次请求中固定使用池内替代 key。上游如果拒绝密文，网关返回该错误，保留历史和上次成功的绑定。
 普通 `/responses` 中携带历史 compaction 项不算新的压缩操作。
 已有加密压缩摘要承载先前历史，保护模式下即使调用 `/responses/compact` 也不会自动删除它。
 不含这类历史摘要的独立 compact 请求仍可按 `compact.stripEncryptedOn400` 配置剥离无效 reasoning 字段。
