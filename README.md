@@ -1,10 +1,16 @@
 # Any Gateway
 
-给 Codex / ChatGPT 客户端 和 anyrouter 之间加一层本地转发器。
+给 Codex / ChatGPT 客户端和 anyrouter.top（简称AT）之间加一层本地转发器。网关返回的信息统一使用 `AT`。
+
+在项目目录运行下列直连示例前，先在同一个 Bash 终端设置域名变量：
+
+```bash
+AT_HOST=$(node -p "new URL(require('./lib/upstream-name').AT_BASE).hostname")
+```
 
 ```
-发请求：Codex  ──>  本地网关  ──>  Any
-收消息：Any    ──>  本地网关  ──>  Codex
+发请求：Codex  ──>  本地网关  ──>  AT
+收消息：AT    ──>  本地网关  ──>  Codex
 ```
 
 零依赖（图片压缩除外，可选装 `sharp`），单进程，`node gateway.js` 就能跑。
@@ -58,7 +64,7 @@ model = "gpt-6-astra"
 model_provider = "any"
 
 [model_providers.any]
-name = "AnyRouter (local gateway)"
+name = "AT (local gateway)"
 base_url = "http://127.0.0.1:8787/v1"
 env_key = "ANY_GATEWAY_KEY"
 wire_api = "responses"
@@ -82,12 +88,12 @@ ChatGPT 桌面端 / 其它客户端：把自定义 API Base 改成 `http://127.0
 ```bash
 # Windows（当前窗口生效；要长期生效用 setx）
 set ANTHROPIC_BASE_URL=http://127.0.0.1:8787
-set ANTHROPIC_AUTH_TOKEN=sk-你的Any Key
+set ANTHROPIC_AUTH_TOKEN=sk-你的AT Key
 set ANTHROPIC_MODEL=claude-fable-5-2
 
 # macOS / Linux
 export ANTHROPIC_BASE_URL=http://127.0.0.1:8787
-export ANTHROPIC_AUTH_TOKEN=sk-你的Any Key
+export ANTHROPIC_AUTH_TOKEN=sk-你的AT Key
 export ANTHROPIC_MODEL=claude-fable-5-2
 ```
 
@@ -131,7 +137,7 @@ DEBUG hello 客户端连通性探测，本地应答 method=HEAD path=/api/hello
 
 ```bash
 curl -s -x http://127.0.0.1:7897 -H "Authorization: Bearer sk-你的Key" \
-  https://anyrouter.top/v1/models | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).data.map(m=>m.id).filter(i=>/claude/i.test(i)).join('\n')))"
+  https://${AT_HOST}/v1/models | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).data.map(m=>m.id).filter(i=>/claude/i.test(i)).join('\n')))"
 ```
 
 对照结果去客户端里改模型名即可，网关这边什么都不用配。
@@ -174,14 +180,14 @@ ERROR 请求最终失败 status=503 attempts=6 clientSees=529 Overloaded（overl
 ```bash
 # 1) 上游到底有哪些模型（不烧额度）
 curl -s -x http://127.0.0.1:7897 -H "Authorization: Bearer sk-你的Key" \
-  https://anyrouter.top/v1/models
+  https://${AT_HOST}/v1/models
 
 # 2) 最小请求试一下：仍返回 503，说明绕过网关后这次调用也未成功
 curl -s -x http://127.0.0.1:7897 -w "\nhttp=%{http_code}\n" \
   -H "content-type: application/json" -H "anthropic-version: 2023-06-01" \
   -H "Authorization: Bearer sk-你的Key" \
   -d '{"model":"claude-fable-5-2","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}' \
-  https://anyrouter.top/v1/messages
+  https://${AT_HOST}/v1/messages
 ```
 
 实测过的一轮（2026-11-13 05:12）：**清单里 10 个 Claude 模型全部 503**（含 `claude-fable-5-2`、
@@ -301,7 +307,7 @@ INFO  ← 流结束 completed events=6 effort=high reasoningTokens=312 ttft=1.42
 WARN  思维强度被降级（疑似降智） requested=high(high) actual=low(low) reasoningTokens=48
 ```
 
-档位映射沿用 Any 的规则（**仅 OpenAI 协议**）：`low→low`、`medium/mid/high→high`、`xhigh/max→max`。
+档位映射沿用 AT 的规则（**仅 OpenAI 协议**）：`low→low`、`medium/mid/high→high`、`xhigh/max→max`。
 只有实际档位低于请求档位才告警，避免误报。Anthropic 协议没有回传档位，这里不会触发。
 
 ### 2b. 这次到底走了哪个渠道
@@ -317,11 +323,11 @@ INFO 首字到达，开始推流 ttft=86.02s attempt=1/6 realModel=claude-fable-
 |---|---|
 | `realModel` | **上游真正回给我们的模型名**（取自 `message_start.message.model`）。中转常把请求的模型映射到别的实体，这个字段才是实际生效的那个 |
 | `key` | 这次用的是哪把 key（多 key 轮换时能看出是哪把在扛） |
-| `rid` | 中转侧请求 ID（`X-Oneapi-Request-Id`），出问题拿这个号找 AnyRouter 查单 |
+| `rid` | 中转侧请求 ID（`X-Oneapi-Request-Id`），出问题拿这个号找 AT 查单 |
 | `edge` | CDN 接入节点（`Via` 头里的 `hk43` / `l2hk12` 这类），能看出落地在哪个区域 |
 | `ch` | 极少数中转会回 `x-channel` / `x-upstream` 之类，有就带上，没有就不出现 |
 
-`AnyRouter` 实测只给 `Server: ESA` + `Via` + `X-Oneapi-Request-Id`，**没有渠道头**。
+`AT` 实测只给 `Server: ESA` + `Via` + `X-Oneapi-Request-Id`，**没有渠道头**。
 所以判断"是不是被偷偷降级了"，看 `realModel` 和 `← 流结束` 里的 `model`/`outputTokens` 更可靠。
 
 ### 3. 429 / 502 / 渠道失败 自动切号
@@ -558,7 +564,7 @@ npm install
 
 两种来源都没有时标记 `contextWindow=unknown`，同模型只额外说明一次，并继续记录实际输入 token。
 不凭 `claude-*`、`[1M]` 后缀或成功接收过多少 token 猜窗口。
-例如 AnyRouter 的 `claude-fable-5-2` 列表若只返回 `id/object/created/owned_by`，其窗口仍是未知。
+例如 AT 的 `claude-fable-5-2` 列表若只返回 `id/object/created/owned_by`，其窗口仍是未知。
 确认容量后，把该响应模型的精确 ID 和 token 数填入 `model.contextWindows`，再重启网关即可。
 
 默认阈值是窗口的 80% / 95%，而非统一的 120K / 400K：
@@ -801,19 +807,19 @@ npm test
 
 ```
 ERROR 上游连通性检查失败 kind=network msg=... SSL alert number 40
-ERROR 直连上游域名在 CDN 侧不可用（Cloudflare error 1001） host=anyrouter.top http=409 server=cloudflare
+ERROR 直连上游域名在 CDN 侧不可用（Cloudflare error 1001） host=AT http=409 server=cloudflare
 ```
 
 直连解析到的地址在 Cloudflare 侧没有对应的源站记录。分两种情况：
 
-- **浏览器也打不开** → 域名真的挂了/换了，去 Any 公告确认新域名
+- **浏览器也打不开** → 域名真的挂了/换了，去 AT 公告确认新域名
 - **浏览器能打开**（尤其你开着 Clash）→ 是本地 DNS 解析被污染，走代理即可，见下面 2b
 
 判断方法（不用起网关）：
 
 ```bash
-curl -s http://anyrouter.top/          # 返回 error code: 1001 就是这种情况
-nslookup anyrouter.top                 # 看 CNAME 指向哪
+curl -s http://${AT_HOST}/          # 返回 error code: 1001 就是这种情况
+nslookup "$AT_HOST"                 # 看 CNAME 指向哪
 ```
 
 拿到新域名后先单独探一下，通了再改配置：
@@ -822,12 +828,12 @@ nslookup anyrouter.top                 # 看 CNAME 指向哪
 node gateway.js --probe https://新域名/v1
 ```
 
-> 2026-10-24 实测：`anyrouter.top` CNAME 到 `bestali.030101.xyz → bestcf.030101.xyz`（CF 优选 IP 域名）。
+> 2026-10-24 实测：`AT` CNAME 到 `bestali.030101.xyz → bestcf.030101.xyz`（CF 优选 IP 域名）。
 > 直连时这条链落在 CF 上一个不存在的自定义主机名，所以 80 端口回 1001、443 握手失败；
 > 走 Clash 时代理侧用远端 DNS，解析到真实节点（响应头 `Server: ESA`），一切正常。
 > 也就是说：**链路没坏，是本机直连的解析结果不对**。
 
-**2. 浏览器能打开 `https://anyrouter.top/`，但网关握手失败**
+**2. 浏览器能打开 AT 首页，但网关握手失败**
 
 几乎一定是上面那种情况：本地 DNS 被污染，必须走代理。`upstream.proxy` 填你的 Clash 端口：
 
@@ -838,7 +844,7 @@ node gateway.js --probe https://新域名/v1
 或者设环境变量 `HTTPS_PROXY`。改完用 `--probe` 验一下：
 
 ```bash
-node gateway.js --probe https://anyrouter.top/v1
+node gateway.js --probe AT
 # 上游连通性检查通过 status=200  →  OK
 ```
 
@@ -854,7 +860,7 @@ DNS 或网络不通，同上，优先查代理。
 如果是启动自检就发现域名级故障，会**直接熔断**，第一个请求也是毫秒级返回，并且把原因写进响应体：
 
 ```json
-{"error":{"message":"[any-gateway] 上游连续连接失败，网关已熔断，11 秒后自动恢复；直连时 anyrouter.top 在 CDN 侧不可用（Cloudflare error 1001），本地 DNS 解析结果可能是错的；检测到本地 7897 端口有代理在跑，设置 \"proxy\": \"http://127.0.0.1:7897\" 即可", ...}}
+{"error":{"message":"[any-gateway] 上游连续连接失败，网关已熔断，11 秒后自动恢复；直连时 AT 在 CDN 侧不可用（Cloudflare error 1001），本地 DNS 解析结果可能是错的；检测到本地 7897 端口有代理在跑，设置 \"proxy\": \"http://127.0.0.1:7897\" 即可", ...}}
 ```
 
 ---
@@ -866,7 +872,7 @@ DNS 或网络不通，同上，优先查代理。
 | 键 | 默认 | 说明 |
 | --- | --- | --- |
 | `listen.port` | 8787 | 本地监听端口 |
-| `upstream.baseUrl` | `https://anyrouter.top/v1` | 上游地址 |
+| `upstream.baseUrl` | `AT` | 上游地址 |
 | `upstream.apiKey` | - | 留空则透传客户端的 Authorization |
 | `upstream.proxy` | 空 | 空=跟随环境变量，`direct`=强制直连，也可填代理 URL |
 | `model.default` | `gpt-6-astra` | OpenAI 协议请求没带 model 时兜底 |

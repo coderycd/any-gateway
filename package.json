@@ -2,7 +2,7 @@
   "name": "any-gateway",
   "version": "1.0.0",
   "private": true,
-  "description": "Codex/ChatGPT 客户端与 anyrouter 之间的本地网关：429 自动切号重试、加密块剥离、僵尸请求掐断、图片压缩、思维强度审计",
+  "description": "Codex/ChatGPT 客户端与 AT 之间的本地网关：429 自动切号重试、加密块剥离、僵尸请求掐断、图片压缩、思维强度审计",
   "main": "gateway.js",
   "engines": {
     "node": ">=18"

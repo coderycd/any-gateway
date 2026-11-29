@@ -11,6 +11,7 @@ const { spawn } = require('node:child_process');
 const { deepMerge } = require('../lib/config');
 const { createKeyPools } = require('../lib/keys');
 
+const { AT_BASE, streamAlias } = require('../lib/upstream-name');
 const GATEWAY = path.resolve(__dirname, '..', 'gateway.js');
 const MODEL = 'gpt-6.1-sol';
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -927,4 +928,66 @@ test('disabled model cooldown preserves upstream Retry-After and waits before an
     'the upstream one-second wait must override the local 20ms backoff cap');
   assert.equal(gw.requests[1].headers.authorization, gw.requests[0].headers.authorization);
   assert.equal(gw.requests[1].headers.session_id, gw.requests[0].headers.session_id);
+});
+
+
+test('AT display alias preserves UTF-8 and partial matches at every stream split', () => {
+  const host = new URL(AT_BASE).hostname.toUpperCase();
+  const bytes = Buffer.from('响应：' + host + '，' + host + ' / an');
+  for (let cut = 0; cut <= bytes.length; cut++) {
+    const alias = streamAlias();
+    const parts = [alias.push(bytes.subarray(0, cut)), alias.push(bytes.subarray(cut)), alias.finish()];
+    assert.equal(Buffer.concat(parts).toString(), '响应：AT，AT / an');
+  }
+});
+
+test('client errors, history, headers and SSE display AT while requests retain the real hostname', async (t) => {
+  const host = new URL(AT_BASE).hostname;
+  const gw = await fixture(t, (res, req) => {
+    assert.equal(req.body.input, host);
+    res.setHeader('x-upstream-name', host.toUpperCase());
+    if (req.body.stream) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      event(res, 'response.output_text.delta', { delta: host });
+      event(res, 'response.completed', { response: { id: 'resp_alias', status: 'completed' } });
+      res.end();
+    } else jsonError(res, { type: 'invalid_request_error', message: '直连 ' + host + ' 失败' }, 400);
+  });
+  const failed = await gw.post({ stream: false, input: host });
+  assert.equal(failed.status, 400);
+  const body = await failed.text();
+  assert.equal(JSON.parse(body).error.message, '直连 AT 失败');
+  assert.equal(Number(failed.headers.get('content-length')), Buffer.byteLength(body));
+  assert.equal(failed.headers.get('x-upstream-name'), 'AT');
+  assert.ok(!JSON.stringify(await gw.admin('/__gateway/recent')).toLowerCase().includes(host));
+  const streamed = await gw.post({ input: host });
+  assert.equal(streamed.status, 200);
+  const events = await streamed.text();
+  assert.ok(events.includes('"delta":"AT"') && !events.includes(host));
+});
+
+test('AT is displayed in health, hello and circuit-breaker errors while CONNECT uses the actual host', async (t) => {
+  const host = new URL(AT_BASE).hostname;
+  const targets = [];
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => { targets.push(req.url); socket.destroy(); });
+  const port = await listen(proxy);
+  t.after(() => new Promise((resolve) => proxy.close(resolve)));
+  const gw = await fixture(t, () => {}, {
+    upstream: { baseUrl: 'AT', proxy: 'http://127.0.0.1:' + port },
+    retry: { maxAttempts: 1, circuitBreaker: { threshold: 1, cooldownMs: 15000 } },
+  });
+  for (const path of ['/__gateway/health', '/api/hello']) {
+    assert.equal((await gw.admin(path)).upstream, 'AT');
+  }
+  const failed = await gw.post();
+  assert.equal(failed.status, 502);
+  const error = (await failed.json()).error;
+  assert.equal(error.upstream, 'AT');
+  assert.ok(!JSON.stringify(error).toLowerCase().includes(host));
+  const blocked = await gw.post();
+  assert.equal(blocked.status, 503);
+  assert.equal(blocked.headers.get('x-gateway-attempts'), '0');
+  assert.match((await blocked.json()).error.message, /网关已熔断/);
+  assert.deepEqual(targets, [host + ':443']);
 });

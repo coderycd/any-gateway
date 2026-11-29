@@ -4,7 +4,7 @@
     "port": 8787
   },
   "upstream": {
-    "baseUrl": "https://anyrouter.top/v1",
+    "baseUrl": "AT",
     "apiKey": "sk-在这里填你的Any Key",
     "apiKeys": [],
     "keyRouting": null,

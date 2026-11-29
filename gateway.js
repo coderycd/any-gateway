@@ -2,10 +2,10 @@
 'use strict';
 
 /**
- * Any Gateway —— Codex / ChatGPT 客户端 与 anyrouter 之间的本地转发器
+ * Any Gateway —— Codex / ChatGPT 客户端 与 AT 之间的本地转发器
  *
- *   Codex ──> 本地网关 ──> Any
- *   Codex <── 本地网关 <── Any
+ *   Codex ──> 本地网关 ──> AT
+ *   Codex <── 本地网关 <── AT
  *
  * 解决：
  *   1. 上游错误细节被客户端吞掉
@@ -20,6 +20,7 @@ const http = require('http');
 const crypto = require('crypto');
 
 const { loadConfig } = require('./lib/config');
+const { AT_BASE, publicBase, publicText, publicBytes, streamAlias } = require('./lib/upstream-name');
 const { Logger } = require('./lib/logger');
 const { SessionStore, short } = require('./lib/session');
 const T = require('./lib/transform');
@@ -107,7 +108,7 @@ function breakerRecordFail() {
     breaker.failures = 0;
     log.error('-', '上游连续连接失败，熔断中', {
       cooldown: `${conf.cooldownMs}ms`,
-      upstream: cfg.upstream.baseUrl,
+      upstream: publicBase(cfg.upstream.baseUrl),
     });
   }
 }
@@ -173,7 +174,7 @@ function respHeaders(headers) {
   const out = {};
   for (const [k, v] of Object.entries(headers || {})) {
     if (DROP_RESP_HEADERS.has(k.toLowerCase())) continue;
-    out[k] = v;
+    out[k] = Array.isArray(v) ? v.map(publicText) : publicText(String(v));
   }
   return out;
 }
@@ -246,7 +247,7 @@ function isRateLimit(out) {
   return out.rateLimited === true || (out.kind === 'status' && out.status === 429);
 }
 
-// Any 的"限流"不止 429：渠道被打爆时返回 500 + get_channel_failed / 负载已达上限，
+// AT 的"限流"不止 429：渠道被打爆时返回 500 + get_channel_failed / 负载已达上限，
 // 这类失败换号（换会话 ID）是有用的，必须切。
 const CHANNEL_FAIL_RE =
   /get_channel_failed|channel[\s_-]?fail|no available channel|no available channels|无可用渠道|渠道.*(失败|不可用)|负载(已经)?达到上限|当前分组.*(饱和|上限)|rate[\s_-]?limit|too many requests|429/i;
@@ -750,7 +751,7 @@ async function proxy(req, res, url) {
     const waitSec = Math.ceil((breaker.openUntil - Date.now()) / 1000);
     stats.total++;
     stats.failed++;
-    log.error(id, '熔断中，立即返回错误', { wait: `${waitSec}s`, upstream: cfg.upstream.baseUrl });
+    log.error(id, '熔断中，立即返回错误', { wait: `${waitSec}s`, upstream: publicBase(cfg.upstream.baseUrl) });
     res.setHeader('retry-after', String(waitSec));
     return sendSynthetic(
       res,
@@ -1161,7 +1162,6 @@ async function proxy(req, res, url) {
         ...channelInfo(out.headers),
         ...usageFields,
       });
-      writeStreamHead(res, out);
       pipeStream(res, out, responseContext);
       return;
     }
@@ -1550,15 +1550,18 @@ function logAttemptFailure(id, attemptNo, out, maxAttempts) {
 
 // ---------------------------------------------------------------- 响应写出
 
-function writeStreamHead(res, out) {
-  if (res.headersSent) return;
-  res.writeHead(out.status || 200, respHeaders(out.headers));
-  for (const c of out.prefix || []) res.write(c);
-}
-
 function pipeStream(res, out, ctx) {
   const up = out.upstreamRes;
   const monitor = out.monitor;
+  const alias = streamAlias();
+  const forward = (chunk) => {
+    const data = alias.push(chunk);
+    if (data.length && !res.write(data)) up.pause();
+  };
+  const resume = () => up.resume();
+  res.on('drain', resume);
+  res.writeHead(out.status || 200, respHeaders(out.headers));
+  for (const chunk of out.prefix || []) forward(chunk);
   let idleTimer = null;
   let finished = false;
   // 已经开始向客户端推字节之后，上游才报的错（例如 japaneast 的 token 限额）
@@ -1729,16 +1732,18 @@ function pipeStream(res, out, ctx) {
       session: ctx.sessionId,
     });
 
+    res.removeListener('drain', resume);
+    const tail = alias.finish();
+    if (tail.length && !res.destroyed && !res.writableEnded) res.write(tail);
     // 收尾：断流要明确告诉客户端这轮失败了，否则半截内容会被当成完整回答
     if (truncated) {
       const detail = midStreamError
         ? `上游在输出途中报错：${summarizeErrorText(JSON.stringify(midStreamError))}`
         : `上游在输出途中断开（已收到 ${s.events} 个事件，没有终止事件）`;
-      notifyTruncated(detail);
+      notifyTruncated(publicText(detail));
     } else if (!res.writableEnded) {
       res.end();
     }
-    up.unpipe(res);
     if (reason === 'completed' && up.complete) up.resume();
     else up.destroy();
   };
@@ -1758,11 +1763,12 @@ function pipeStream(res, out, ctx) {
   arm();
 
   up.on('data', (chunk) => {
+    if (finished) return;
+    forward(chunk);
     lastUpstreamDataAt = Date.now();
     monitor.feed(chunk); // 前缀已解析过，这里继续喂后续数据，用于统计
     arm();
     if (monitor.terminalType) {
-      // pipe's data listener must forward this terminal chunk before res.end().
       queueMicrotask(() => finish('completed'));
     }
     // 已经开始推流之后上游才报错（例如 japaneast 的 token 限额）：
@@ -1785,8 +1791,7 @@ function pipeStream(res, out, ctx) {
     }
   });
 
-  // 先注册 end 再 pipe：pipe 会在源结束时自动 res.end()，
-  // 必须抢在它前面把"这轮其实失败了"写进流里。
+  // 在响应结束前标记断流。
   up.on('end', () => finish(monitor.terminalType ? 'completed' : 'upstream-ended'));
   up.on('error', (err) => {
     transportError = { message: err.message, code: err.code };
@@ -1803,12 +1808,14 @@ function pipeStream(res, out, ctx) {
   // The complete message can already be in the buffered prefix.
   if (monitor.terminalType) finish('completed');
   else if (res.destroyed || res.writableEnded) finish('client-closed');
-  else up.pipe(res);
+  else if (!res.writableNeedDrain) up.resume();
 }
 
 function finishJson(res, out, ctx) {
   requestBudgets.success(requestPolicies.get(res)?.entry);
-  const body = out.body || Buffer.alloc(0);
+  const raw = out.body || Buffer.alloc(0);
+  const contentType = String(out.headers?.['content-type'] || '');
+  const body = out.json || /text\/|json|xml|javascript/i.test(contentType) ? publicBytes(raw) : raw;
   const s = out.json && out.json.usage ? out.json.usage : {};
   const details = s.output_tokens_details || {};
   const dur = Date.now() - ctx.startedAt;
@@ -1946,7 +1953,7 @@ function finishFail(res, out, ctx) {
   const historyMessage = history.upstreamFailureCount
     ? `\n同一请求已收到 ${history.upstreamFailureCount} 次上游 HTTP 错误，最近一次为 HTTP ${history.lastUpstreamHttpStatus}: ${history.lastUpstreamError}` : '';
   const failureContext = `${out.failureFromPreviousRequest ? '\n当前请求未转发，以上为此前失败原因。' : ''}${historyMessage}${stopMessage}`;
-  const gatewayDetails = { code: out.kind, attempts: ctx.attempts, upstream: cfg.upstream.baseUrl,
+  const gatewayDetails = { code: out.kind, attempts: ctx.attempts, upstream: publicBase(cfg.upstream.baseUrl),
     ...failureFields(out), ...history, ...pause, ...recovery,
     errorOrigin: headers['x-gateway-error-origin'], timeoutPhase: out.timeoutPhase,
     insufficientAttemptBudget: out.insufficientAttemptBudget || undefined,
@@ -2003,12 +2010,13 @@ function finishFail(res, out, ctx) {
               type: 'gateway_error',
               code: out.kind,
               attempts: ctx.attempts,
-              upstream: cfg.upstream.baseUrl,
+              upstream: publicBase(cfg.upstream.baseUrl),
             },
           })
         );
     headers['content-type'] = 'application/json';
   }
+  body = publicBytes(body);
   headers['content-length'] = String(body.length);
   delete headers['content-encoding'];
 
@@ -2075,7 +2083,7 @@ function sendSynthetic(res, status, message, extra, isAnth) {
         ),
       }
     : { error: Object.assign({ message: `[any-gateway] ${full}`, type: 'gateway_error' }, extra || {}) };
-  const body = Buffer.from(JSON.stringify(payload));
+  const body = Buffer.from(publicText(JSON.stringify(payload)));
   res.writeHead(status, {
     'content-type': 'application/json',
     'content-length': String(body.length),
@@ -2112,7 +2120,7 @@ function answerHello(req, res, url) {
     res.end();
   } else {
     const body = Buffer.from(
-      JSON.stringify({ ok: true, service: 'any-gateway', upstream: cfg.upstream.baseUrl })
+      JSON.stringify({ ok: true, service: 'any-gateway', upstream: publicBase(cfg.upstream.baseUrl) })
     );
     res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(body.length) });
     res.end(body);
@@ -2124,7 +2132,7 @@ function answerHello(req, res, url) {
 
 function admin(req, res, url) {
   const send = (code, obj) => {
-    const body = Buffer.from(JSON.stringify(obj, null, 2));
+    const body = Buffer.from(publicText(JSON.stringify(obj, null, 2)));
     res.writeHead(code, { 'content-type': 'application/json', 'content-length': String(body.length) });
     res.end(body);
   };
@@ -2132,7 +2140,7 @@ function admin(req, res, url) {
   if (url.pathname === '/__gateway/health') {
     return send(200, {
       ok: !breakerOpen(),
-      upstream: cfg.upstream.baseUrl,
+      upstream: publicBase(cfg.upstream.baseUrl),
       model: cfg.model.force || cfg.model.default,
       anthropicModel: T.forcedModel(cfg, true) || cfg.model.anthropicDefault,
       anthropicModelLocked: !!T.forcedModel(cfg, true),
@@ -2173,7 +2181,7 @@ function admin(req, res, url) {
       keys: keyPools.snapshot(),
       keyRouting: cfg.upstream.keyRouting,
       config: {
-        upstream: cfg.upstream.baseUrl,
+        upstream: publicBase(cfg.upstream.baseUrl),
         maxAttempts: cfg.retry.maxAttempts,
         rateLimitMaxAttempts: cfg.retry.rateLimitMaxAttempts,
         maxElapsedMs: cfg.retry.maxElapsedMs,
@@ -2300,7 +2308,7 @@ async function diagnoseDomain() {
           配置: `"proxy": "http://127.0.0.1:${port}"`,
         });
       } else {
-        log.error('-', '这是域名/源站侧的问题，去 Any 的公告/群里确认域名是否已更换');
+        log.error('-', '这是域名/源站侧的问题，去 AT 的公告/群里确认域名是否已更换');
       }
       return true;
     }
@@ -2375,7 +2383,7 @@ const server = http.createServer((req, res) => {
   proxy(req, res, url).catch((err) => {
     log.error('-', '未捕获异常', { err: err.message, stack: (err.stack || '').split('\n')[1] });
     if (!res.headersSent) {
-      const body = Buffer.from(JSON.stringify({ error: { message: err.message, type: 'gateway_error' } }));
+      const body = Buffer.from(JSON.stringify({ error: { message: publicText(err.message), type: 'gateway_error' } }));
       res.writeHead(500, { 'content-type': 'application/json', 'content-length': String(body.length) });
       res.end(body);
     } else if (!res.writableEnded) {
@@ -2385,8 +2393,8 @@ const server = http.createServer((req, res) => {
 });
 
 if (cfg._meta.args.probe) {
-  cfg.upstream.baseUrl = String(cfg._meta.args.probe).replace(/\/+$/, '');
-  process.stdout.write(`探测上游: ${cfg.upstream.baseUrl}\n`);
+  cfg.upstream.baseUrl = cfg._meta.args.probe === 'AT' ? AT_BASE : String(cfg._meta.args.probe).replace(/\/+$/, '');
+  process.stdout.write(`探测上游: ${publicBase(cfg.upstream.baseUrl)}\n`);
   preflight().then((ok) => {
     process.stdout.write(ok ? '结果: 可用\n' : '结果: 不可用\n');
     log.close();
@@ -2403,13 +2411,13 @@ server.keepAliveTimeout = 65000;
 if (cfg._meta.args.help) {
   process.stdout.write(
     [
-      'Any Gateway —— Codex/ChatGPT 客户端 与 anyrouter 之间的本地转发器',
+      'Any Gateway —— Codex/ChatGPT 客户端 与 AT 之间的本地转发器',
       '',
       '用法: node gateway.js [选项]',
       '',
       '  -p, --port <n>           本地监听端口（默认 8787）',
       '      --host <addr>        监听地址（默认 127.0.0.1）',
-      '  -u, --upstream <url>     上游 base（默认 https://anyrouter.top/v1）',
+      '  -u, --upstream <url>     上游 base（默认 AT）',
       '  -k, --key <key>          上游 API Key（默认读 config.json）',
       '  -m, --model <name>       兜底模型（默认 gpt-6-astra）',
       '      --log-dir <dir>      日志目录（默认 ./logs）',
@@ -2436,7 +2444,7 @@ if (cfg._meta.args.check) {
       {
         config: cfg._meta.configPath || '(默认值)',
         listen: `${cfg.listen.host}:${cfg.listen.port}`,
-        upstream: cfg.upstream.baseUrl,
+        upstream: publicBase(cfg.upstream.baseUrl),
         model: cfg.model.force || cfg.model.default,
         fallback: (cfg.model.fallback && cfg.model.fallback.length) ? cfg.model.fallback.join(' -> ') : '(未配置)',
         anthropicModel: T.forcedModel(cfg, true) || cfg.model.anthropicDefault,
@@ -2465,7 +2473,7 @@ server.listen(cfg.listen.port, cfg.listen.host, () => {
   const addr = `${cfg.listen.host}:${cfg.listen.port}`;
   log.info('-', '网关已启动', {
     listen: addr,
-    upstream: cfg.upstream.baseUrl,
+    upstream: publicBase(cfg.upstream.baseUrl),
     model: cfg.model.force || cfg.model.default,
     fallback: (cfg.model.fallback && cfg.model.fallback.length) ? cfg.model.fallback.join(' -> ') : '无',
     anthropicModel: T.forcedModel(cfg, true) || cfg.model.anthropicDefault,
