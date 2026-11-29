@@ -97,6 +97,7 @@ async function fixture(t, override = {}) {
     if (req.url === '/v1/models') return send(200, { data: [{ id: 'small-model', context_window: 200000, max_output_tokens: 128000 }] });
     if (state.failure) {
       state.failure = false;
+      if (state.retryAfter) res.setHeader('retry-after', state.retryAfter);
       return send(429, { type: 'error', error: state.error || { type: 'error', message: 'Service Unavailable' } });
     }
     const message = { id: 'msg_context', type: 'message', role: 'assistant', model: state.model,
@@ -169,7 +170,7 @@ async function fixture(t, override = {}) {
           tools: [{ name: 'Read', input_schema: { type: 'object' } }],
           messages: [{ role: 'user', content: 'hi' }], ...body }),
       });
-      return { status: response.status, text: await response.text() };
+      return { status: response.status, headers: response.headers, text: await response.text() };
     },
     logs: async () => {
       await delay(25);
@@ -403,13 +404,70 @@ test('Claude unavailable responses preserve the actual route across retries and 
     gw.state.failure = true;
     const response = await gw.post();
     assert.equal(response.status, 429);
-    assert.equal(JSON.parse(response.text).error.message, 'Service Unavailable');
+    const error = JSON.parse(response.text).error;
+    assert.match(error.message, /^Service Unavailable(?:\n|$)/);
+    if (i === 0) assert.equal(error.message, 'Service Unavailable');
+    else {
+      assert.equal(error.gateway.upstreamFailureCount, i + 1);
+      assert.equal(error.gateway.lastUpstreamHttpStatus, 429);
+      assert.equal(error.gateway.lastUpstreamError, 'Service Unavailable');
+    }
   }
   assert.ok(gw.requests.every((req) => anthropicSessionId(req.body) === 'original'));
   assert.ok(gw.requests.every((req) => req.headers.authorization === gw.requests[0].headers.authorization));
   const stats = await gw.get('/__gateway/stats');
   assert.equal(stats.sessions.rotations, 0);
   assert.ok(stats.keys.every((key) => !key.cooling));
+});
+
+test('Nov 22: pause only the unchanged large conversation after three unavailable POSTs', async (t) => {
+  const gw = await fixture(t, { retry: { maxAttempts: 1 } });
+  const large = { messages: [{ role: 'user', content: 'x'.repeat(1400000) }] };
+  gw.state.usage = { input_tokens: 2, cache_read_input_tokens: 367640, output_tokens: 4 };
+  assert.equal((await gw.post(large)).status, 200);
+  let retryAt;
+  for (let post = 1; post <= 4; post++) {
+    gw.state.failure = post <= 3;
+    const response = await gw.post(large);
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('x-should-retry'), post < 3 ? null : 'false');
+    if (post < 3) continue;
+    const { message, gateway } = JSON.parse(response.text).error;
+    assert.match(message, /Service Unavailable/);
+    assert.match(message, /367642 tokens/);
+    assert.match(message, /\/compact/);
+    assert.equal(gateway.upstreamFailureCount, 3);
+    assert.equal(gateway.unavailablePosts, 3);
+    assert.equal(gateway.lastUpstreamHttpStatus, 429);
+    assert.equal(gateway.upstreamHttpReceived, post === 3);
+    assert.equal(gateway.errorOrigin, post === 3 ? 'upstream' : 'gateway');
+    assert.equal(response.headers.get('x-gateway-attempts'), post === 3 ? '1' : '0');
+    assert.equal(response.headers.get('retry-after'), null);
+    if (post === 3) retryAt = gateway.retryAvailableAt;
+    assert.equal(response.headers.get('x-gateway-retry-at'), retryAt);
+  }
+  assert.equal(gw.requests.length, 4);
+  const failure = (await gw.logs()).find((row) => row.kind === 'status' && row.bodyBytes);
+  assert.equal(failure.previousBodyBytes, gw.requests[0].bytes);
+  assert.equal(failure.bodyBytes, gw.requests[1].bytes);
+  assert.equal(failure.previousContextTokens, 367642);
+  assert.ok(Number.isFinite(failure.previousFirstEventMs));
+  assert.equal((await gw.post({ ...large, max_tokens: 128 })).status, 200);
+  assert.equal((await gw.post({ stream: false, tools: [], messages: [...large.messages,
+    { role: 'user', content: 'Please summarize the conversation so far.' }] })).status, 200);
+});
+
+test('an upstream waiting instruction breaks the large POST failure streak', async (t) => {
+  const gw = await fixture(t, { retry: { maxAttempts: 1, bigBodyBytes: 1, sameRequest: { largeUnavailableMaxPosts: 2 } } });
+  for (const retryAfter of [null, '2', null]) {
+    gw.state.failure = true;
+    gw.state.retryAfter = retryAfter;
+    const response = await gw.post();
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get('x-should-retry'), null);
+    assert.equal(response.headers.get('retry-after'), retryAfter);
+  }
+  assert.equal((await gw.post()).status, 200);
 });
 
 for (const format of ['legacy', 'json', 'explicit']) {

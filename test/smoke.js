@@ -598,6 +598,7 @@ async function main() {
       {
         retry: { baseDelayMs: 40, maxDelayMs: 120, maxAttempts: 4, channelMaxAttempts: 2 },
         model: {
+          cooldownMs: 30000, // 本组最后一项验证管理接口清除已开启的模型冷却
           anthropicDefault: 'claude-fable-5-2',
           anthropicFallback: [],
           aliases: { 'claude-opus-5': 'claude-fable-5-2' },

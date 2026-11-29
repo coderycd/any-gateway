@@ -30,6 +30,7 @@ const { classifyFailure, rateLimitInfo } = require('./lib/errors');
 const { ModelContextCatalog, anthropicSessionId } = require('./lib/context');
 const { clientTimeoutMs, requestDeadline, RequestBudgetStore } = require('./lib/request-budget');
 const { RetryBudget, LatencyWindow } = require('./lib/retry-budget');
+const { ModelCooldown } = require('./lib/model-cooldown');
 
 const cfg = loadConfig();
 const log = new Logger(cfg);
@@ -82,46 +83,16 @@ const probeCache = new Map();
 
 // 熔断：连续网络失败说明是链路/域名问题，继续重试只会让客户端干等
 const breaker = { failures: 0, openUntil: 0 };
-// 模型级冷却：切了几个号都是"渠道不可用"，说明模型整体没容量，短期内直接快速失败
-const modelCooldown = new Map();
-// 同一模型反复无渠道的次数，用来把冷却时间翻倍递增
-const modelStrikes = new Map();
-
-function cooldownForModel(model) {
-  const strikes = modelStrikes.get(model) || 0;
-  const base = cfg.model.cooldownMs || 20000;
-  const cap = cfg.model.maxCooldownMs || base;
-  if (strikes <= 1) return base;
-  return Math.min(base * Math.pow(2, strikes - 1), cap);
-}
-
-function markModelDead(model) {
-  if (!model) return 0;
-  const strikes = (modelStrikes.get(model) || 0) + 1;
-  modelStrikes.set(model, strikes);
-  const ms = cooldownForModel(model);
-  modelCooldown.set(model, Date.now() + ms);
-  return ms;
-}
-
-function reviveModel(model) {
-  if (!model) return;
-  modelCooldown.delete(model);
-  modelStrikes.delete(model);
-}
+// 默认不根据上游不可用自行封锁模型；显式开启冷却时，同轮迟到失败不续期。
+const modelCooldown = new ModelCooldown({
+  baseMs: cfg.model.cooldownMs ?? 0,
+  maxMs: cfg.model.maxCooldownMs ?? cfg.model.cooldownMs ?? 0,
+});
 // 最近一次域名级故障的结论，会带进 503 响应体，客户端能直接看到原因
 let lastDiagnosis = '';
 
 function modelCoolingLeft(model) {
-  if (!model) return 0;
-  const until = modelCooldown.get(model);
-  if (!until) return 0;
-  const left = until - Date.now();
-  if (left <= 0) {
-    modelCooldown.delete(model);
-    return 0;
-  }
-  return left;
+  return modelCooldown.remaining(model);
 }
 
 function breakerOpen() {
@@ -400,7 +371,7 @@ function observeUsage(ctx, usage, ttftMs) {
     if (!prior || prior.startedAt <= ctx.startedAt) {
       requestUsage.delete(ctx.usageKey);
       requestUsage.set(ctx.usageKey, { usage, model: context.model, requestModel: ctx.forwardedModel,
-        ttftMs, startedAt: ctx.startedAt, at: Date.now() });
+        bodyBytes: ctx.bodyBytes, ttftMs, startedAt: ctx.startedAt, at: Date.now() });
       if (requestUsage.size > 512) requestUsage.delete(requestUsage.keys().next().value);
     }
   }
@@ -702,8 +673,10 @@ async function proxy(req, res, url) {
     req.headers['anthropic-version'] || '', req.headers['anthropic-beta'] || '',
   ], originalBodyHash) : null;
   const budgetEntry = requestBudgets.acquire(fingerprint);
+  const bigBodyBytes = cfg.retry.bigBodyBytes || 1000000;
   const deadlineAt = Math.min(clientDeadline, auxiliaryDeadline, budgetEntry ? budgetEntry.deadlineAt : Infinity);
   const policy = { entry: budgetEntry, deadlineAt, clientTimeoutMs: clientTimeout,
+    largeConversation: !!budgetEntry && req.method === 'POST' && requestKind === 'conversation' && bodyBuf.length >= bigBodyBytes,
     clientRetryCount: /^\d+$/.test(String(req.headers['x-stainless-retry-count'] || ''))
       ? Number(req.headers['x-stainless-retry-count']) : undefined,
     fields: () => ({ requestFingerprint: budgetEntry ? budgetEntry.key.slice(0, 16) : undefined,
@@ -762,6 +735,14 @@ async function proxy(req, res, url) {
 
   const dumpReq = log.dump(`${id}-request.json`, bodyBuf);
 
+  const pause = requestBudgets.largePostPause(budgetEntry);
+  if (pause) {
+    stats.total++;
+    stats.failed++;
+    return finishFail(res, { ...budgetEntry.pausedFailure, pause, errorOrigin: 'gateway', failureFromPreviousRequest: true },
+      { id, attempts: 0, attemptLog: [], startedAt, summary, sessionId, clientSession, dumpReq, isAnth });
+  }
+
   if (preserveRoute && ((binding && ((keys.size > 0 && !protectedKey) || (keys.size === 0 && binding.keyId !== callerKeyId))) ||
       (keyPools.isolated && !protectedKey))) {
     stats.total++;
@@ -777,6 +758,7 @@ async function proxy(req, res, url) {
     stats.total++;
     stats.failed++;
     log.error(id, '熔断中，立即返回错误', { wait: `${waitSec}s`, upstream: cfg.upstream.baseUrl });
+    res.setHeader('retry-after', String(waitSec));
     return sendSynthetic(
       res,
       503,
@@ -829,27 +811,52 @@ async function proxy(req, res, url) {
       setModel(alt);
     } else {
       const waitSec = Math.ceil(cooling / 1000);
+      const cooldown = modelCooldown.snapshot(mkey(modelName));
+      const upstreamStatus = cooldown && cooldown.upstreamHttpStatus;
+      const upstreamMessage = cooldown && cooldown.message;
       stats.total++;
       stats.failed++;
-      log.warn(id, '模型无可用渠道，快速失败', {
+      log.warn(id, '模型处于网关冷却，当前请求未转发', {
         model: modelName,
         wait: `${waitSec}s`,
-        hint: '客户端选的模型在中转侧没有渠道；换一个模型或等上游恢复 —— 网关不会改写你选的模型名',
+        errorOrigin: 'gateway',
+        upstreamHttpStatus: upstreamStatus,
+        lastUpstreamError: upstreamMessage,
+        retryAt: cooldown && cooldown.retryAt,
+        hint: '冷却基于近期失败；当前上游是否恢复尚未验证，换会话不会清除同模型冷却',
       });
       res.setHeader('retry-after', String(waitSec));
+      res.setHeader('x-gateway-error-origin', 'gateway');
       return sendSynthetic(
         res,
         503,
-        `模型 ${modelName} 当前无可用渠道（上游 503 / get_channel_failed），${waitSec} 秒后自动重试`,
+        `模型 ${modelName} 因近期上游失败处于网关冷却，${waitSec} 秒后可重试。` +
+          (upstreamStatus ? `最近上游返回 HTTP ${upstreamStatus}${upstreamMessage ? `: ${upstreamMessage}` : ''}。` : '') +
+          '当前请求未转发，尚未确认上游是否恢复。',
         {
           attempts: 0,
           id,
           model: modelName,
+          code: 'model_cooldown',
+          errorOrigin: 'gateway',
+          upstreamHttpStatus: upstreamStatus,
+          lastUpstreamError: upstreamMessage,
+          cooldownRemainingMs: cooling,
+          retryAt: cooldown && cooldown.retryAt,
         },
         isAnth
       );
     }
   }
+
+  // 重试沿用入场时的轮次；不能让旧请求在冷却过期后获得新轮次再加罚。
+  const modelAttemptTokens = new Map();
+  const modelAttemptToken = (model) => {
+    const key = mkey(model);
+    if (!modelAttemptTokens.has(key)) modelAttemptTokens.set(key, modelCooldown.begin(key));
+    return modelAttemptTokens.get(key);
+  };
+  modelAttemptToken(modelName);
 
   // 进请求时所有 key 都在冷却：直接告诉客户端还要等多久，别白试
   // 只看当前模型：haiku 在冷却不代表 opus 也在冷却
@@ -878,7 +885,10 @@ async function proxy(req, res, url) {
 
   // 可选探针仅作诊断。固定模型时直接转发完整请求，不另外发小包探测。
   const pfCfg = cfg.preflight || {};
-  if (isAnth && !forcedModel && !isCountTokens && pfCfg.enabled === true && bodyBuf.length >= (pfCfg.minBodyBytes || 200000)) {
+  // Repeated failures already describe the real route. An optional probe must
+  // not run ahead of the shared-budget guard on a client retry.
+  if (isAnth && !forcedModel && !isCountTokens && !budgetEntry?.lastFailure && Date.now() < deadlineAt &&
+      pfCfg.enabled === true && bodyBuf.length >= (pfCfg.minBodyBytes || 200000)) {
     const pf = await preflightChannel({
       id,
       modelName,
@@ -910,7 +920,6 @@ async function proxy(req, res, url) {
   let maxAttempts = cfg.retry.maxAttempts;
 
   // 传输体积影响重复上传的成本，与模型上下文容量分开处理。
-  const bigBodyBytes = cfg.retry.bigBodyBytes || 1000000;
   if (bodyBuf.length >= bigBodyBytes && maxAttempts > 2) {
     maxAttempts = Math.max(2, Math.ceil(cfg.retry.maxAttempts / 2));
     log.debug(id, '按传输体积限制重试次数', {
@@ -961,6 +970,25 @@ async function proxy(req, res, url) {
     // Recheck after backoff, including retries entered via stripping/fallback.
     // Do not replace the last real error with a new attempt that cannot prefill.
     const minimumMs = minimumRetryMsFor(modelName);
+    const previousFailure = attemptNo === 1 && budgetEntry?.lastFailure;
+    const requestTimeLeftMs = Math.max(0, deadlineAt - Date.now());
+    // A new client POST is still a retry of the same failed request. Its first
+    // attempt uses the hard deadline, not this POST's internal retry window.
+    if (previousFailure && requestTimeLeftMs < minimumMs) {
+      const requestBudgetInsufficient = budgetEntry.deadlineAt - Date.now() < minimumMs;
+      log.warn(id, '相同请求剩余时间不足以等待 Claude 首字，保留此前失败并停止自动重试', {
+        ...policy.fields(), ...retryBudget.fields(), ...failureFields(previousFailure),
+        ...upstreamFailureHistory(budgetEntry),
+        remainingMs: requestTimeLeftMs, minimumMs: Math.round(minimumMs), attempts,
+        failureFromPreviousRequest: true, requestBudgetInsufficient,
+      });
+      stats.total++;
+      stats.failed++;
+      finishFail(res, { ...previousFailure, noRetry: true, failureFromPreviousRequest: true,
+        insufficientAttemptBudget: true, requestBudgetInsufficient },
+        { id, attempts, attemptLog, startedAt, summary, sessionId, clientSession, dumpReq, isAnth });
+      return;
+    }
     const retryTimeLeftMs = retryBudget.remaining();
     if (attemptNo > 1 && lastFail && (retryTimeLeftMs <= 0 || retryTimeLeftMs < minimumMs)) {
       log.warn(id, '剩余重试时间不足以等待 Claude 首字，返回当前上游错误', {
@@ -973,6 +1001,7 @@ async function proxy(req, res, url) {
       return;
     }
     attempts = attemptNo;
+    const cooldownToken = modelAttemptToken(modelName);
 
     // 重试前换会话（切号）
     if (attempts > 1 && rotated) {
@@ -1093,6 +1122,11 @@ async function proxy(req, res, url) {
       const prior = priorUsage(usageKeyFor(modelName), modelName, requestUsage);
       out.previousContextTokens = prior ? T.contextTokensOf(prior.usage) : undefined;
       out.previousCachedInputTokens = prior ? prior.usage.cachedInputTokens : undefined;
+      if (policy.largeConversation) {
+        out.bodyBytes = bodyBuf.length;
+        out.previousBodyBytes = prior?.bodyBytes;
+        out.previousFirstEventMs = prior?.ttftMs;
+      }
       out.noRetry = Date.now() >= deadlineAt;
       out.permanentError = failure.permanent || out.noRetry;
       out.retryAfterMs = failure.retryAfterMs;
@@ -1100,13 +1134,13 @@ async function proxy(req, res, url) {
 
     const responseContext = { id, attempts, attemptLog, startedAt, summary, sessionId, clientSession,
       isAnth, isCompact, adviceKey, requestKind, usageKey: usageKeyFor(modelName),
-      hasConversation: !!adviceSession, forwardedModel: modelName };
+      hasConversation: !!adviceSession, forwardedModel: modelName, bodyBytes: bodyBuf.length };
 
     // ---- 成功且是流式：开始向客户端推流
     if (out.action === 'ready') {
       if (isAnth && adviceSession) retryLatency.observe(usageKeyFor(modelName), out.ttftMs);
       breakerRecordOk();
-      reviveModel(mkey(modelName));
+      modelCooldown.success(mkey(modelName), cooldownToken);
       keys.reward(keyEntry, mkey(modelName));
       if (recordsResponseRoute) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
       if (isAnth) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
@@ -1145,7 +1179,7 @@ async function proxy(req, res, url) {
       stats.total++;
       stats.ok++;
       breakerRecordOk();
-      reviveModel(mkey(modelName));
+      modelCooldown.success(mkey(modelName), cooldownToken);
       keys.reward(keyEntry, mkey(modelName));
       if (recordsResponseRoute) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
       if (isAnth) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
@@ -1280,7 +1314,11 @@ async function proxy(req, res, url) {
     const timeExhausted = retryBudget.remaining() <= 0;
     const keysExhausted = !preserveRoute && rateLimited && !noChannel && keys.rotatable && keys.coolingLeft(mkey(modelName)) > 0;
     if (channelExhausted && modelName) {
-      const cdMs = forcedModel || preserveRoute ? 0 : markModelDead(mkey(modelName));
+      const cdMs = forcedModel || preserveRoute ? 0 : modelCooldown.fail(mkey(modelName), cooldownToken, {
+        errorOrigin: out.errorOrigin,
+        upstreamHttpStatus: out.upstreamHttpStatus,
+        message: summarizeErrorText(out.upstreamError?.message || out.semanticErrorText || out.errorText),
+      });
       const alt = fallbackCandidates(modelName)[0];
       if (alt && !timeExhausted && retryBudget.remaining() >= minimumRetryMsFor(alt)) {
         log.warn(id, '主模型无可用渠道，降级到备用模型', {
@@ -1297,14 +1335,15 @@ async function proxy(req, res, url) {
         stats.fallbacks++;
         continue;
       }
-      log.warn(id, preserveRoute ? '绑定路由不可用，保留加密历史的原 key 和会话' : forcedModel ? '固定模型本次尝试均失败，后续请求仍尝试同一模型' : keepUnavailableRoute ? 'Claude 上游连续不可用，进入短期模型冷却' : '模型无可用渠道，切号无效，进入短期冷却', {
+      log.warn(id, preserveRoute ? '绑定路由不可用，保留加密历史的原 key 和会话' : forcedModel ? '固定模型本次尝试均失败，后续请求仍尝试同一模型' : modelCooldown.baseMs <= 0 ? '本次上游重试结束，未设置模型冷却' : cdMs > 0 ? '上游连续不可用，当前模型冷却中' : '上游请求失败，旧轮次结果不再延长模型冷却', {
         model: modelName,
         tries: channelFails,
         cooldown: cdMs ? `${Math.round(cdMs / 1000)}s` : undefined,
+        retryAt: modelCooldown.snapshot(mkey(modelName))?.retryAt,
         fallback: Array.isArray(fallbackList) && fallbackList.length ? '已用尽' : '未配置',
         hint: forcedModel
           ? `保持 ${forcedModel}，等上游恢复后重试；不会尝试其他模型`
-          : '上游暂时没有可用渠道，等待恢复或调整客户端模型',
+          : '本次上游未能提供服务；不能据此确定配额耗尽或所有渠道掉线',
       });
     }
     if (attempts >= maxAttempts || netExhausted || zombieExhausted || channelExhausted || rateExhausted || timeExhausted || keysExhausted || !shouldRetry(out) || breakerOpen()) {
@@ -1325,7 +1364,7 @@ async function proxy(req, res, url) {
     }
 
     const delay = Math.max(
-      channelFail && out.retryAfterMs == null
+      channelFail && !keepUnavailableRoute && !preserveRoute && out.retryAfterMs == null
         ? Math.min(backoffMs(attempts), cfg.retry.channelDelayMs || 400)
         : backoffMs(attempts, out.retryAfterMs),
       preserveRoute && rateLimited ? keys.coolingFor(keyEntry, mkey(modelName)) : 0);
@@ -1432,7 +1471,7 @@ async function proxy(req, res, url) {
       !preserveRoute && !keepUnavailableRoute && cfg.retry.rotateSession && (rotateUseful || (out.kind === 'network' && cfg.retry.rotateOnNetworkError));
     rotateReason = channelFail ? 'channel' : out.kind === 'stream-timeout' ? 'zombie' : out.kind;
 
-    // 渠道级失败换号可能立刻生效，用固定短延迟；有 Retry-After 时仍按上游要求等
+    // 换路由时可短等；保持原路由则指数退避，有 Retry-After 时遵守上游等待时间。
     stats.retries++;
     log.warn(id, `第 ${attempts} 次尝试失败，${delay}ms 后重试`, {
       ...retryBudget.fields(), ...failureFields(out),
@@ -1470,6 +1509,18 @@ function failureFields(out) {
   };
 }
 
+function upstreamFailureHistory(entry) {
+  const last = entry?.lastUpstreamFailure;
+  if (!last || !entry.upstreamFailureCount) return {};
+  let detail = last.errorText;
+  try {
+    const parsed = JSON.parse(detail);
+    detail = parsed?.error?.message || parsed?.message || detail;
+  } catch { /* Keep the bounded original text for non-JSON upstream errors. */ }
+  return { upstreamFailureCount: entry.upstreamFailureCount,
+    lastUpstreamHttpStatus: last.upstreamHttpStatus, lastUpstreamError: summarizeErrorText(detail) };
+}
+
 function logAttemptFailure(id, attemptNo, out, maxAttempts) {
   const cap = maxAttempts || cfg.retry.maxAttempts;
   const head = {
@@ -1482,12 +1533,15 @@ function logAttemptFailure(id, attemptNo, out, maxAttempts) {
     errorStatus: out.errorStatus !== out.status ? out.errorStatus : undefined,
     attemptMs: out.elapsedMs,
     upstreamHeadersMs: out.upstreamHeadersMs,
+    bodyBytes: out.bodyBytes,
+    previousBodyBytes: out.previousBodyBytes,
+    previousFirstEventMs: out.previousFirstEventMs,
+    previousContextTokens: out.previousContextTokens,
   };
   if (out.rateLimited) {
     Object.assign(head, out.rateLimitInfo || {});
     head.quotaRegion = out.quotaRegion;
     head.retryAfterMs = out.retryAfterMs;
-    head.previousContextTokens = out.previousContextTokens;
     head.previousCachedInputTokens = out.previousCachedInputTokens;
     if (out.tokenRateLimited && !(out.rateLimitInfo && out.rateLimitInfo.tpmLimit !== undefined)) head.tpmLimit = 'not-provided';
   }
@@ -1517,6 +1571,7 @@ function pipeStream(res, out, ctx) {
   let midStreamError = null;
   let errorGraceTimer = null;
   let transportError = null;
+  let lastUpstreamDataAt = Date.now();
 
   /**
    * 上游没给终止事件就断开时，必须让客户端"知道这轮失败了"。
@@ -1602,12 +1657,14 @@ function pipeStream(res, out, ctx) {
         upstreamError: midStreamError ? summarizeErrorText(JSON.stringify(midStreamError)) : undefined,
         streamEndReason,
         transportError: transportError || undefined,
+        lastUpstreamDataAgoMs: Date.now() - lastUpstreamDataAt,
+        streamIdleTimeoutMs: cfg.timeout.idleMs,
         cause: midStreamError
           ? '上游在推流途中发送了错误事件，详见 upstreamError；已推送内容无法自动重放'
           : streamEndReason === 'idle-timeout'
             ? '网关检测到推流空闲超过 timeout.idleMs，主动结束连接'
             : '未收到终止事件且传输已结束；仅凭断流无法确认限流或渠道故障',
-        do: '已向客户端补发失败事件（response.failed / error），本轮会被判为失败，直接重试即可',
+        do: '已向客户端补发失败事件（response.failed / error）；若重试仍在相近时长断流，应检查代理、中转和模型后端的时限',
       });
     } else if (ctx.isCompact) {
       logCompaction(ctx, s);
@@ -1655,6 +1712,8 @@ function pipeStream(res, out, ctx) {
       ttft: out.ttftMs != null ? `${(out.ttftMs / 1000).toFixed(2)}s` : '-',
       session: short(ctx.sessionId),
       streamEndReason: truncated ? streamEndReason : undefined,
+      lastUpstreamDataAgoMs: Date.now() - lastUpstreamDataAt,
+      streamIdleTimeoutMs: cfg.timeout.idleMs,
       ...usageFields,
     }));
     checkReasoning(ctx.id, ctx.summary.effort, s.effort, s.reasoningTokens);
@@ -1698,11 +1757,14 @@ function pipeStream(res, out, ctx) {
 
   const arm = () => {
     if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(onIdle, cfg.timeout.idleMs);
+    idleTimer = null;
+    // 0 disables the idle limit, consistent with response collection/body reads.
+    if (cfg.timeout.idleMs > 0) idleTimer = setTimeout(onIdle, cfg.timeout.idleMs);
   };
   arm();
 
   up.on('data', (chunk) => {
+    lastUpstreamDataAt = Date.now();
     monitor.feed(chunk); // 前缀已解析过，这里继续喂后续数据，用于统计
     arm();
     if (monitor.terminalType) {
@@ -1716,7 +1778,7 @@ function pipeStream(res, out, ctx) {
       log.warn(ctx.id, '上游在推流途中回了错误事件，这轮大概率要断', {
         msg: summarizeErrorText(JSON.stringify(midStreamError)),
       });
-      // 正常会紧跟一个断流；若上游不关连接，别让客户端干等（空闲超时是 5 分钟）
+      // 上游已经明确报错；若不关连接，结束这条失败的流。
       errorGraceTimer = setTimeout(() => {
         log.warn(ctx.id, '上游报错后连接仍未关闭，主动断开', { grace: '2s' });
         try {
@@ -1826,9 +1888,23 @@ function finishJson(res, out, ctx) {
 
 function finishFail(res, out, ctx) {
   const policy = requestPolicies.get(res);
-  const noRetry = out.noRetry || (policy && Date.now() >= policy.deadlineAt);
+  let pause = out.pause;
+  if (policy?.largeConversation && ctx.attempts > 0 && !out.failureFromPreviousRequest && !out.noRetry) {
+    const unavailable = out.kind === 'status' && [429, 503].includes(out.upstreamHttpStatus) &&
+      out.retryAfterMs == null && NO_CHANNEL_RE.test(out.semanticErrorText || out.errorText) && isNoChannel(out);
+    pause = requestBudgets.finishLargePost(policy.entry, ctx.startedAt, unavailable, out);
+  }
+  const noRetry = !!pause || out.noRetry || (policy && Date.now() >= policy.deadlineAt);
   const recovery = requestBudgets.recovery(policy?.entry);
-  requestBudgets.failure(policy?.entry, out);
+  if (out.requestBudgetInsufficient && policy?.entry && !recovery.requestBudgetExhausted) {
+    Object.assign(recovery, { requestBudgetInsufficient: true, requestBudgetExhausted: false,
+      retryAvailableAt: new Date(policy.entry.retryAvailableAt).toISOString(),
+      cooldownRemainingMs: Math.max(0, policy.entry.retryAvailableAt - Date.now()) });
+  }
+  // Actual attempts are counted in the retry loop. Formatting or replaying a
+  // stored failure must not count another upstream response.
+  if (!out.failureFromPreviousRequest) requestBudgets.failure(policy?.entry, out, { recordAttempt: false });
+  const history = upstreamFailureHistory(policy?.entry);
   const keys = keyPools.forProtocol(out.keyProtocol || (ctx.isAnth ? 'anthropic' : 'openai'));
   let status = out.errorStatus || out.status || 502;
   // 上游先回了 200 再断流，不能把 200 透给客户端
@@ -1840,21 +1916,47 @@ function finishFail(res, out, ctx) {
   headers['x-gateway-attempts'] = String(ctx.attempts);
   headers['x-gateway-error-origin'] = out.errorOrigin || (out.kind === 'network' ? 'transport' : 'upstream');
   if (noRetry) headers['x-should-retry'] = 'false';
-  if (recovery.requestBudgetExhausted) {
-    headers['x-gateway-retry-at'] = recovery.retryAvailableAt;
-    headers['x-gateway-cooldown-ms'] = String(recovery.cooldownRemainingMs);
+  const wait = recovery.retryAvailableAt ? recovery : pause;
+  if (wait) {
+    headers['x-gateway-retry-at'] = wait.retryAvailableAt;
+    headers['x-gateway-cooldown-ms'] = String(wait.cooldownRemainingMs);
   }
   if (policy?.entry) headers['x-gateway-request-fingerprint'] = policy.entry.key.slice(0, 16);
-  if (status === 429) {
-    const waitMs = Math.max(out.retryAfterMs || 0, out.preserveRoute
-      ? keys.coolingFor(keys.byId(out.keyId), out.modelKey) : keys.coolingLeft(out.modelKey));
+  if (status === 429 || status === 503) {
+    const waitMs = Math.max(out.retryAfterMs || 0, modelCoolingLeft(out.modelKey), status === 429
+      ? out.preserveRoute ? keys.coolingFor(keys.byId(out.keyId), out.modelKey) : keys.coolingLeft(out.modelKey)
+      : 0);
     if (waitMs > 0) headers['retry-after'] = String(Math.ceil(waitMs / 1000));
   }
 
-  const upstreamIsAnthError =
-    out.errorText && /"type"\s*:\s*"error"/.test(out.errorText) && /"error"\s*:\s*\{/.test(out.errorText);
-  // Claude 全模型 503 = 中转侧分组没有可用 Claude 渠道，这种"裸 503"要说人话
+  let upstreamAnthError = null;
+  if (ctx.isAnth && out.errorText) {
+    try {
+      const parsed = JSON.parse(out.errorText);
+      if (parsed.type === 'error' && parsed.error && typeof parsed.error === 'object' && !Array.isArray(parsed.error)) {
+        upstreamAnthError = parsed;
+      }
+    } catch { /* Malformed upstream bodies use the gateway error envelope. */ }
+  }
+  // 503 只能证明本次上游未能提供服务，不能证明整个分组无渠道。
   const anthNoChannel = !!ctx.isAnth && status === 503;
+  const recoveryMessage = wait ? `请在 ${Math.ceil(wait.cooldownRemainingMs / 1000)} 秒后手动重试，重复请求不会延长冷却。` : '';
+  const pauseMessage = pause ? `\n同一大请求连续 ${pause.unavailablePosts} 次 POST 遇到上游暂不可用。${recoveryMessage}` +
+    (out.previousContextTokens ? ` 上一轮同类请求实测输入 ${out.previousContextTokens} tokens。` : '') +
+    '也可用 /compact 缩短历史后再试。上下文是否超限仍待确认。' : '';
+  const stopMessage = recovery.requestBudgetExhausted
+    ? `\n同一请求的 ${Math.round(requestBudgets.maxElapsedMs / 1000)} 秒总等待预算已耗尽，本次自动重试已停止。${recoveryMessage}`
+    : out.insufficientAttemptBudget
+      ? `\n剩余时间不足以完成下一次尝试，本次自动重试已停止。${recoveryMessage}`
+      : pause ? pauseMessage : noRetry ? '\n剩余时间不足以继续等待或重试，本次自动重试已停止。' : '';
+  const historyMessage = history.upstreamFailureCount
+    ? `\n同一请求已收到 ${history.upstreamFailureCount} 次上游 HTTP 错误，最近一次为 HTTP ${history.lastUpstreamHttpStatus}: ${history.lastUpstreamError}` : '';
+  const failureContext = `${out.failureFromPreviousRequest ? '\n当前请求未转发，以上为此前失败原因。' : ''}${historyMessage}${stopMessage}`;
+  const gatewayDetails = { code: out.kind, attempts: ctx.attempts, upstream: cfg.upstream.baseUrl,
+    ...failureFields(out), ...history, ...pause, ...recovery,
+    errorOrigin: headers['x-gateway-error-origin'], timeoutPhase: out.timeoutPhase,
+    insufficientAttemptBudget: out.insufficientAttemptBudget || undefined,
+    retryable: noRetry ? false : undefined };
 
   if (out.upstreamError && (status === 429 || out.status < 400) && !ctx.isAnth) {
     const err = out.upstreamError;
@@ -1865,24 +1967,30 @@ function finishFail(res, out, ctx) {
       param: err.param || null,
     } }));
     headers['content-type'] = 'application/json';
-  } else if (out.errorText && out.kind === 'status' && !anthNoChannel && (!ctx.isAnth || upstreamIsAnthError)) {
-    body = Buffer.from(out.errorText);
-    headers['content-type'] = headers['content-type'] || 'application/json';
+  } else if (out.errorText && out.kind === 'status' && (!anthNoChannel || pause) && (!ctx.isAnth || upstreamAnthError)) {
+    if (ctx.isAnth && (noRetry || out.failureFromPreviousRequest || history.upstreamFailureCount > 1)) {
+      // Preserve the upstream schema and error type while making the stop
+      // reason visible in CLI clients that only display error.message.
+      body = Buffer.from(JSON.stringify({ ...upstreamAnthError, error: { ...upstreamAnthError.error,
+        message: `${upstreamAnthError.error.message || summarizeErrorText(out.errorText)}\n[any-gateway] ${failureContext.trimStart()}`,
+        gateway: gatewayDetails } }));
+      headers['content-type'] = 'application/json';
+    } else {
+      body = Buffer.from(out.errorText);
+      headers['content-type'] = headers['content-type'] || 'application/json';
+    }
   } else {
     const hint = anthNoChannel
-      ? '上游没有任何可用的 Claude 渠道（503 Service Unavailable）。这是中转侧问题：key 所在分组没绑定 Claude 渠道，或渠道全部掉线。换 key / 分组，或稍后重试。'
+      ? '本次上游返回 HTTP 503，暂时无法提供服务；仅凭该响应不能确定配额耗尽、分组配置错误或所有渠道掉线。'
       : upstreamHint(out);
     const detail = summarizeErrorText(out.errorText);
-    const cause = out.errorOrigin === 'gateway'
+    const cause = pause && out.failureFromPreviousRequest ? '同一大请求处于重试冷却期' : out.errorOrigin === 'gateway'
       ? out.kind !== 'stream-timeout' ? '网关响应校验失败'
         : ['first-event', 'headers'].includes(out.timeoutPhase)
           ? out.upstreamHttpStatus == null ? '等待超时，未收到上游 HTTP 响应头' : '已收到上游响应头，但等待首个有效事件超时'
           : '网关等待响应超时'
       : out.kind === 'network' ? '上游连接失败' : '上游未能返回有效响应';
-    const stopMessage = recovery.requestBudgetExhausted
-      ? `\n同一请求的 ${Math.round(requestBudgets.maxElapsedMs / 1000)} 秒总等待预算已耗尽，本次自动重试已停止。请在 ${Math.ceil(recovery.cooldownRemainingMs / 1000)} 秒后手动重试；重复请求不会延长冷却。`
-      : noRetry ? '\n本次请求等待时限已到，停止自动重试。' : '';
-    const message = `[any-gateway] ${cause}: ${detail}${out.failureFromPreviousRequest ? '\n当前请求未转发，以上为此前失败原因。' : ''}${hint ? `\n提示: ${hint}` : ''}${stopMessage}`;
+    const message = `[any-gateway] ${cause}: ${detail}${hint ? `\n提示: ${hint}` : ''}${failureContext}`;
     body = ctx.isAnth
       ? Buffer.from(
           JSON.stringify({
@@ -1890,11 +1998,7 @@ function finishFail(res, out, ctx) {
             error: {
               type: anthropicErrorType(status),
               message,
-              gateway: { code: out.kind, attempts: ctx.attempts, upstream: cfg.upstream.baseUrl,
-                ...failureFields(out),
-                ...recovery,
-                errorOrigin: headers['x-gateway-error-origin'], timeoutPhase: out.timeoutPhase,
-                retryable: noRetry ? false : undefined },
+              gateway: gatewayDetails,
             },
           })
         )
@@ -1916,7 +2020,9 @@ function finishFail(res, out, ctx) {
 
   log.error(ctx.id, '请求最终失败', {
     ...policy?.fields(),
+    ...history, ...pause, ...recovery,
     ...policy?.retryBudget?.fields(), ...failureFields(out), gatewayStatus: status,
+    insufficientAttemptBudget: out.insufficientAttemptBudget || undefined,
     errorOrigin: headers['x-gateway-error-origin'], timeoutPhase: out.timeoutPhase,
     clientRetryCount: policy?.clientRetryCount, retryable: noRetry ? false : undefined,
     status,
@@ -1938,6 +2044,7 @@ function finishFail(res, out, ctx) {
     status,
     failed: true,
     error: summarizeErrorText(out.errorText),
+    ...history,
     session: ctx.sessionId,
   });
 
@@ -1978,7 +2085,6 @@ function sendSynthetic(res, status, message, extra, isAnth) {
   res.writeHead(status, {
     'content-type': 'application/json',
     'content-length': String(body.length),
-    'retry-after': String(res.getHeader('retry-after') ?? Math.ceil((cfg.retry.circuitBreaker.cooldownMs || 15000) / 1000)),
   });
   res.end(body);
 }
@@ -2047,6 +2153,9 @@ function admin(req, res, url) {
       keyRouting: cfg.upstream.keyRouting,
       breaker: { open: breakerOpen(), until: breaker.openUntil || null },
       proxy: cfg.upstream.resolvedProxy || 'direct',
+      streamIdleTimeoutMs: cfg.timeout.idleMs,
+      modelCooldownMs: modelCooldown.baseMs,
+      respectRetryAfter: cfg.retry.respectRetryAfter,
     });
   }
   if (url.pathname === '/__gateway/stats') {
@@ -2081,11 +2190,14 @@ function admin(req, res, url) {
         clientGraceMs: cfg.timeout.clientGraceMs,
         anthropicMinAttemptMs: cfg.retry.anthropicMinAttemptMs,
         anthropicRotateOnUnavailable: cfg.retry.anthropicRotateOnUnavailable,
+        modelCooldownMs: modelCooldown.baseMs,
+        respectRetryAfter: cfg.retry.respectRetryAfter,
         preserveEncryptedHistory: cfg.retry.preserveEncryptedHistory,
         rotateSession: cfg.retry.rotateSession,
         firstEventMs: cfg.timeout.firstEventMs,
         anthropicFirstEventMs: cfg.timeout.anthropicFirstEventMs,
         anthropicHeadersMs: cfg.timeout.anthropicHeadersMs,
+        idleMs: cfg.timeout.idleMs,
         stripEncryptedOn400: cfg.compact.stripEncryptedOn400,
       },
     });
@@ -2113,7 +2225,6 @@ function admin(req, res, url) {
     retryLatency.entries.clear();
     const models = modelCooldown.size;
     modelCooldown.clear();
-    modelStrikes.clear();
     breaker.failures = 0;
     breaker.openUntil = 0;
     const keyCount = keyPools.resetAll();
@@ -2344,6 +2455,9 @@ if (cfg._meta.args.check) {
         keyPool: keys.size ? `${keys.size} 把 (${keys.labels().join(', ')})` : '(空)',
         keyRouting: cfg.upstream.keyRouting,
         proxy: cfg.upstream.resolvedProxy || '直连',
+        streamIdleTimeoutMs: cfg.timeout.idleMs,
+        modelCooldownMs: modelCooldown.baseMs,
+        respectRetryAfter: cfg.retry.respectRetryAfter,
         logDir: cfg.log.dir,
       },
       null,
@@ -2373,6 +2487,7 @@ server.listen(cfg.listen.port, cfg.listen.host, () => {
     preserveEncryptedHistory: cfg.retry.preserveEncryptedHistory,
     firstEvent: `${cfg.timeout.firstEventMs}ms`,
     anthropicFirstEvent: `${cfg.timeout.anthropicFirstEventMs}ms`,
+    streamIdleTimeout: cfg.timeout.idleMs > 0 ? `${cfg.timeout.idleMs}ms` : 'disabled',
     keys: keys.size > 1 ? `${keys.size} 把 (${keys.labels().join(', ')})` : keys.labels()[0] || '透传客户端',
     keyRouting: cfg.upstream.keyRouting,
     proxy: cfg.upstream.resolvedProxy || '直连',

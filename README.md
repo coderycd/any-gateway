@@ -97,6 +97,7 @@ export ANTHROPIC_MODEL=claude-fable-5-2
 - 模型名原样透传：客户端选什么就发什么，不改名、不自动降级（`model.aliases` / `model.anthropicFallback` 默认都是空的）
 - 从 `metadata.session_id` 或 `metadata.user_id`（旧式字符串 / JSON 字符串）识别 Claude 会话；需要换号时同步改写，成功后后续请求沿用已接受的会话 ID。
 - Claude 的普通 `429/503 Service Unavailable` 默认不触发换 key / 会话；真实配额限流仍按原策略处理。需要恢复原切换行为可设 `retry.anthropicRotateOnUnavailable=true`。
+- 模型自主冷却默认关闭（`model.cooldownMs=0`、`model.maxCooldownMs=0`）。普通 `Service Unavailable` 不会封锁该模型的后续请求；上游未提供等待提示时，也不会因此生成 `Retry-After`。上游明确给出的 `Retry-After` 仍会透传，并用于本次内部重试等待。
 - 400 + `thinking block signature is invalid` 时，压缩请求会自动剥掉 `thinking` / `redacted_thinking` 再试一次
 
 **一定要把客户端自己的超时放宽**，否则它会在上游刚出首字前就断开：
@@ -125,8 +126,8 @@ DEBUG hello 客户端连通性探测，本地应答 method=HEAD path=/api/hello
 **2）模型名原样透传（默认不改写）。** 客户端选什么模型，网关就发什么模型 ——
 不改名、不映射、也不在主模型没渠道时偷偷换成别的模型。
 
-这一点很重要：客户端硬编码的模型名（比如 `claude-opus-5`）如果上游没有，表现就是
-429/503 `Service Unavailable`，看着像限流，其实是没这个渠道。想知道上游到底有什么：
+客户端硬编码的模型名（比如 `claude-opus-5`）如果上游不支持，可能返回
+429/503 `Service Unavailable`，但这一响应也可能来自临时不可用，不能单独证明模型不存在。可以先核对上游列出的模型：
 
 ```bash
 curl -s -x http://127.0.0.1:7897 -H "Authorization: Bearer sk-你的Key" \
@@ -157,7 +158,7 @@ alias=claude-opus-5 → claude-opus-4-7
 
 **不是。** Claude Code 拿到 `error.type = "overloaded_error"` 就会显示
 `API Error: Repeated 529 Overloaded errors. The API is at capacity`，
-而这个类型是网关在**上游 503 / 没渠道**时按 Anthropic 规范补的（`anthropicErrorType()`）。
+而这个类型是网关在**上游返回 503** 时按 Anthropic 错误类型补的（`anthropicErrorType()`）。
 
 对照方法：网关日志里同一条请求会写
 
@@ -165,8 +166,8 @@ alias=claude-opus-5 → claude-opus-4-7
 ERROR 请求最终失败 status=503 attempts=6 clientSees=529 Overloaded（overloaded_error）
 ```
 
-`status=503` 才是真相——中转侧没有可用的 Claude 渠道。`529` 只是客户端对
-`overloaded_error` 的显示名，改 `ANTHROPIC_*` 环境变量一点用都没有。
+`status=503` 是这次请求实际返回的 HTTP 状态。`529` 是客户端对
+`overloaded_error` 的显示方式；单凭它不能确定是临时容量不足、分组配置问题还是其他上游故障。
 
 **30 秒确认到底是谁的问题**（绕开网关直连上游，只花几个 token）：
 
@@ -175,7 +176,7 @@ ERROR 请求最终失败 status=503 attempts=6 clientSees=529 Overloaded（overl
 curl -s -x http://127.0.0.1:7897 -H "Authorization: Bearer sk-你的Key" \
   https://anyrouter.top/v1/models
 
-# 2) 最小请求试一下：还 503 就是上游没渠道，网关改不了
+# 2) 最小请求试一下：仍返回 503，说明绕过网关后这次调用也未成功
 curl -s -x http://127.0.0.1:7897 -w "\nhttp=%{http_code}\n" \
   -H "content-type: application/json" -H "anthropic-version: 2023-06-01" \
   -H "Authorization: Bearer sk-你的Key" \
@@ -185,9 +186,10 @@ curl -s -x http://127.0.0.1:7897 -w "\nhttp=%{http_code}\n" \
 
 实测过的一轮（2026-11-13 05:12）：**清单里 10 个 Claude 模型全部 503**（含 `claude-fable-5-2`、
 `claude-opus-4-7`、`claude-sonnet-4-5`），两把 key 都一样；同期 `gpt-6-astra` 回的是
-`get_channel_failed 负载已经达到上限` —— 整个中转都没容量，跟本地配置无关。
+`get_channel_failed 负载已经达到上限`。这些记录说明当时测试的请求在上游失败，不能据此判断现在的可用性。
 
-上游恢复后如果网关还在"快速失败"，是模型冷却还没到期（最长 5 分钟），直接解除：
+默认不再设置模型冷却，因此后续 POST 不会仅因之前的 `Service Unavailable` 被本地拒绝。
+如果显式启用了正数模型冷却，需等其到期；管理接口也可手动清除冷却，但会同时重置 key 冷却和网络熔断：
 
 ```bash
 curl -s http://127.0.0.1:8787/__gateway/reset
@@ -332,29 +334,26 @@ INFO 首字到达，开始推流 ttft=86.02s attempt=1/6 realModel=claude-fable-
 - 冷却/切号是**按对话粘性**的：切到新号后，这个对话后续请求继续用新号，不会每个请求都换（否则全程 0 缓存）
 - 尊重 `Retry-After`，其余情况指数退避 + 抖动
 
-**切号无效就及时止损**：如果连着换了 `retry.channelMaxAttempts`（默认 3）个号，返回的还是同一个
-`get_channel_failed`，说明是该**模型整体没容量**，再切也没用。此时网关会：
+**限制本次请求的重试次数**：连续收到渠道不可用错误达到 `retry.channelMaxAttempts`（默认 3）后，
+网关结束本次重试并返回真实上游错误；保持原路由时，这 3 次尝试不代表已经试过 3 个账号。
+当前默认行为是：
 
-1. 立刻放弃（不再跑满 6 次、不再等退避）
-2. 把这个模型放进 `model.cooldownMs`（默认 20s）的冷却；同一个模型反复无渠道时冷却按 2 倍递增，上限 `model.maxCooldownMs`（默认 300s）
-3. 冷却期内的请求毫秒级返回 503，并说明原因
+1. 达到次数或耗时预算后停止本次重试；不据此宣称整个模型的所有渠道都不可用。
+2. `model.cooldownMs` 和 `model.maxCooldownMs` 均默认为 `0`，不设置模型冷却；下一次 POST 正常进入请求处理，不会被之前的模型失败直接拦成 503。
+3. 上游未要求等待时，不因普通 `Service Unavailable` 合成 `Retry-After`；明确给出的等待提示仍会保留，本次内部重试也会遵守。
 
-实测对比（2026-10-24，astra 无容量时）：
+单请求尝试上限、客户端截止时间和同一请求共享预算仍然生效。若需要兼容以前的本地冷却策略，可以显式设置正数，例如：
 
+```json
+"model": { "cooldownMs": 20000, "maxCooldownMs": 300000 }
 ```
-优化前：30s 后才失败，6 次切号全白费，客户端还会不停重试
-优化后：3.7s 失败；随后请求 21ms 返回 503「模型 gpt-6-astra 当前无可用渠道，20 秒后自动重试」
-```
+
+这时才会启用本地 20 秒起步、最高 300 秒的模型冷却；这些时间是显式本地策略，不是上游返回的等待要求。
 
 ### 3b. 模型降级（默认关闭：客户端选什么就发什么）
 
 **两条降级链默认都是空的**（`model.fallback: []`、`model.anthropicFallback: []`），
-模型没渠道时网关**如实失败**，不会替你换成别的模型：
-
-```
-WARN 模型无可用渠道，切号无效，进入短期冷却 model=claude-fable-5-2 tries=3
-     hint=网关不改写模型名，也不会自动换模型 —— 换一个模型或等上游恢复
-```
+模型暂不可用时网关**如实失败**，不会替你换成别的模型，也不会默认设置模型冷却。
 
 这是刻意的：换模型不是"降级"，是**换了另一个东西在写你的代码**。Claude Code 依赖
 `tool_use` / `thinking` 的语义，换成 `gpt-*` 会直接坏掉；Codex 那边换成 `claude-*` 同理。
@@ -367,15 +366,15 @@ WARN 模型无可用渠道，切号无效，进入短期冷却 model=claude-fabl
 ```
 
 ```
-WARN 主模型无可用渠道，降级到备用模型 from=gpt-6-astra to=gpt-6.1-sol tries=3 cooldown=20s
+WARN 主模型无可用渠道，降级到备用模型 from=gpt-6-astra to=gpt-6.1-sol tries=3 cooldown=0s
 WARN 本次请求由备用模型完成 requested=gpt-6-astra actual=gpt-6.1-sol attempts=4
 ```
 
 - **协议不能串味**：`anthropicFallback` 里的 `gpt-*`、`fallback` 里的 `claude-*` 会被硬过滤掉，
   配置写错了也不会生效，启动时会打 WARN 提示哪个被忽略了
-- 主模型进冷却后，后续请求**直接**用备用模型，不再白试一次（实测 10ms 内发出）
+- 默认不冷却主模型，后续请求仍先尝试客户端选定的模型。只有显式启用正数模型冷却时，冷却期间才直接尝试已配置的备用模型。
 - 备用模型有独立的尝试预算，不会被主模型的次数耗尽
-- 备用模型成功会清掉主模型的冷却计时，下个请求仍会先试主模型
+- 成功只清除实际成功模型的冷却；备用模型成功不能证明主模型已恢复。
 
 > **跨模型降级会撞 `400 invalid_encrypted_content`**：推理块的 `encrypted_content` 跟模型绑定，
 > 会话历史里 A 模型的密文 B 模型解不开。所以一旦降级链真的生效过，**这个会话就废了**——
@@ -459,8 +458,8 @@ node gateway.js --keys sk-aaa,sk-bbb
 
 现在：
 
-- 失败文案命中 `Service Unavailable` / `无可用渠道` / `get_channel_failed`，且**不含**配额类字样（`quota` / `余额` / `rpm` / `rate limit`…）→ 判定为**模型级故障**
-- 模型级故障**不冷却 key**。Claude 默认保留当前 key / 会话；OpenAI 或开启 `retry.anthropicRotateOnUnavailable` 时可以切换尝试。达到渠道失败次数上限后，仍按已有配置执行模型冷却 / 降级。
+- 失败文案命中 `Service Unavailable` / `无可用渠道` / `get_channel_failed`，且**不含**配额类字样（`quota` / `余额` / `rpm` / `rate limit`…）→ 按上游暂不可用处理，不推断 key 配额耗尽或所有渠道都不可用。
+- 此类错误**不冷却 key，也不默认冷却模型**。Claude 默认保留当前 key / 会话；OpenAI 或开启 `retry.anthropicRotateOnUnavailable` 时可以切换尝试。达到渠道失败次数上限后返回本次错误；模型冷却和模型降级都需要显式配置。
 - 冷却槽位按 `模型` 分开存，`haiku` 挂了不影响 `opus`，日志里能看到 `模型: xxx`
 - `/__gateway/stats` 的 `keys[].coolingByModel` 能看到每个模型上各自的剩余冷却
 
@@ -468,7 +467,7 @@ node gateway.js --keys sk-aaa,sk-bbb
 WARN Claude 上游暂不可用，保留当前会话和 key status=429 session=… reason=未发现配额限流证据，换会话不能保证恢复容量
 ```
 
-**判断是不是 key 的问题，看这个**：如果两把 key 都在几百毫秒内返回同一句 `Service Unavailable`，而且第二把几乎没被用过，那就是模型没容量 —— 再加 key 也没用，只能等或换模型。
+两把 key 都返回同一句 `Service Unavailable`，说明这两次调用都未能获得服务；这不足以证明全部模型渠道都没容量，也不能确认 key 配额耗尽。应结合上游请求 ID、分组和渠道日志继续核对。
 
 ### 4. compaction 400 剥离加密块
 
@@ -516,7 +515,9 @@ npm install
 - 超过 `timeout.firstEventMs`（默认 120000）还没拿到第一个 token 事件 → 断开上游、换会话、重试
 - Claude 协议单独用 `timeout.anthropicFirstEventMs`（默认 300000）：大上下文 prefill 常见 60~120s 首字，卡 120s 会误杀本该成功的请求
 - Claude 的僵尸重试只给 `retry.anthropicZombieMaxAttempts`（默认 1）次，且**不换会话**——换号会让 12 万字符的上下文缓存全失效，重来一次只会更慢
-- 流已经开始推给客户端后，`timeout.idleMs`（默认 300000）内没有新数据 → 断开（此时不能再重试，否则会重复内容）
+- 流已经开始推给客户端后，`timeout.idleMs`（默认 300000）内没有新数据 → 断开（此时不能再重试，否则会重复内容）。设为 `0` 可禁用此空闲计时，持续等待上游；上游断开、返回错误或客户端取消仍会正常结束请求。
+- 修改配置后需重启生效。`/__gateway/health` 的 `streamIdleTimeoutMs` 为 `0` 表示运行中的进程已禁用空闲计时；启动日志也会显示 `streamIdleTimeout=disabled`。这不会取消开始推流前的响应头/首事件超时，或非流式收集的总预算。
+- 流结束日志的 `lastUpstreamDataAgoMs` 是距网关最近一次收到上游数据的毫秒数，`streamIdleTimeoutMs` 是本进程的空闲时限。持续有数据却在固定总时长断开，应核查代理、中转和模型后端的总时限；本地禁用空闲计时不能恢复已经断开的上游连接。
 
 ### 7. 客户端断开就立刻收手
 
@@ -642,6 +643,15 @@ INFO 压缩效果已确认，上游实际输入已下降 beforeTokens=345526 aft
 样本按会话粘性时长过期；估计值最多占当前配置重试窗口的一半、不低于上述最低值，
 最终不超过该协议首事件超时。单次 77 秒的慢响应不会直接阻止后续仍有 54 秒预算的重试。
 请求日志用 `requestKind=conversation|auxiliary|compact` 区分普通对话、无工具的非流式辅助请求和压缩请求。
+模型冷却默认关闭（`model.cooldownMs=0`、`model.maxCooldownMs=0`）。**显式启用正数冷却时**，
+按请求入场轮次计数：同一轮并发失败只开启一次冷却，其他在途请求的迟到失败，
+包括冷却到期后才返回的失败，都不会续期或翻倍。同轮成功会解除该轮冷却；
+只有冷却结束后新入场的请求再次失败才递增等待时间，旧轮结果不会覆盖更新一轮的冷却。
+本地冷却拒绝返回 503、`attempts=0` 和 `errorOrigin=gateway`，并保留最近真实的
+`upstreamHttpStatus`、`lastUpstreamError` 和 `retryAt`，不会将上游 429 误报为上游 503。
+在该显式冷却模式下，触发冷却的 429/503 也带上相应 `Retry-After`；默认模式不因普通
+`Service Unavailable` 自行生成这个头，上游明确提供的等待提示仍会保留。Claude 保持原 key/会话时使用指数退避，
+仅在允许切换路由时使用 `retry.channelDelayMs` 的短等待上限。
 非流式完成日志记录 `requestKind`、`textChars` 和 `stopReason`，不输出响应正文；
 辅助任务的短回复不会触发压缩失败提示或后续压缩效果核对。
 `transportPhase=streaming` 表示已经开始推流，`completed` 表示完成，
@@ -878,10 +888,10 @@ DNS 或网络不通，同上，优先查代理。
 | `retry.preserveEncryptedHistory` | true | reasoning、加密压缩摘要及服务器端历史引用保持原 key / 会话，禁用自动跨路由与模型降级 |
 | `retry.networkMaxAttempts` | 2 | 网络层故障（DNS/TLS/连接被拒）单独限次，换号救不了网络 |
 | `retry.rotateOnNetworkError` | false | 网络故障是否也换会话 ID |
-| `retry.channelMaxAttempts` | 3 | 渠道失败最多切几个号，超过就认定模型无容量并提前放弃 |
-| `retry.channelDelayMs` | 400 | 渠道失败的等待时间（换号立刻可能生效，不做指数退避） |
-| `model.cooldownMs` | 20000 | 模型确认无容量后的快速失败窗口 |
-| `model.maxCooldownMs` | 300000 | 同一模型反复无渠道时冷却翻倍递增的上限 |
+| `retry.channelMaxAttempts` | 3 | 本次请求的渠道失败尝试上限；保持原路由时不代表换了多个账号 |
+| `retry.channelDelayMs` | 400 | 允许切换路由时的短等待上限；保持原路由时使用指数退避 |
+| `model.cooldownMs` | 0 | 模型自主冷却，默认关闭；显式设为正数可启用本地快速失败窗口 |
+| `model.maxCooldownMs` | 0 | 显式启用模型冷却时的递增上限；0 使用基础冷却时长 |
 | `model.fallback` | `[]` | OpenAI 协议的降级链（默认空=不降级）。填了也只能是同协议，`claude-*` 会被过滤 |
 | `model.anthropicFallback` | `[]` | Claude 协议的降级链（默认空=不降级，客户端选什么就用什么）。填了也只能是同协议，`gpt-*` 会被过滤 |
 | `retry.circuitBreaker` | `{threshold:3, cooldownMs:15000}` | 连续 N 次网络失败后熔断，期间直接返回 503 |
@@ -894,7 +904,7 @@ DNS 或网络不通，同上，优先查代理。
 | `timeout.anthropicHeadersMs` | 300000 | Claude 协议等响应头的超时（2.8MB 请求体常要 160~200s） |
 | `timeout.anthropicFirstEventMs` | 300000 | Claude 协议的首字超时（大上下文更宽容） |
 | `retry.anthropicZombieMaxAttempts` | 1 | Claude 僵尸请求最多重试几次（不换号） |
-| `timeout.idleMs` | 300000 | 推流中空闲超时 |
+| `timeout.idleMs` | 300000 | 推流/响应收集的空闲超时；0 禁用空闲检查，非流式收集仍受总预算约束 |
 | `compact.stripEncryptedOn400` | true | 400 时剥离加密块 |
 | `compact.onlyCompaction` | true | 只在 compaction 请求上剥离 |
 | `compact.stripHistoryThinking` | **false** | 剥掉历史 thinking 块。默认关：会丢推理链、掉质量，请求体大请用 `/compact` 或新开会话 |
@@ -1021,7 +1031,7 @@ stream_max_retries = 1
     "clientGraceMs": 1000
   },
   "retry": {
-    "sameRequest": { "maxElapsedMs": 600000, "cooldownMs": 60000, "ttlMs": 1800000, "maxEntries": 1000 }
+    "sameRequest": { "maxElapsedMs": 600000, "cooldownMs": 60000, "ttlMs": 1800000, "maxEntries": 1000, "largeUnavailableMaxPosts": 3 }
   }
 }
 ```
@@ -1032,12 +1042,26 @@ stream_max_retries = 1
 - `sameRequest.maxElapsedMs`：Claude 同一会话、相同客户端认证身份、相同路径/协议头及原始请求体
   的累计等待上限，默认 10 分钟。客户端再次 POST 不会重置此预算；已经开始正常推流的生成
   不会被它中断。内容或会话变化使用新预算，成功完成后删除对应记录。`0` 禁用此保护。
+- 同一请求已有失败记录时，客户端再次 POST 也会检查最低首字等待窗口。剩余时间不足时
+  不再发送上游请求，保留此前失败并返回 `x-gateway-attempts: 0`、`x-should-retry: false`。
+  首次请求仍可使用自身剩余时间；检查不会把新一轮内部重试预算当作首次尝试的上限。
+  提前停止标记为 `requestBudgetInsufficient: true`，只有真正到达截止时间才标记
+  `requestBudgetExhausted: true`；恢复时间仍是原共享预算截止时间加冷却时间。
 - 达到预算后返回 `x-should-retry: false`，进入固定 `sameRequest.cooldownMs` 冷却（默认 60 秒）。
   冷却从共享预算截止时间起算，期间相同请求快速失败，重复请求不会推迟恢复时间。
   到期后的下一次请求获得新预算；仍有执行中的请求时不重置其预算。只保存指纹和失败摘要，最多 1000 条。
   响应头 `x-gateway-retry-at`（UTC 时间）和 `x-gateway-cooldown-ms` 明确标出何时可以再试。
+  因共享预算剩余时间不足而提前停止时也返回这两个头，倒计时包含尚未用完的预算和固定冷却。
   `x-should-retry: false` 只停止当前自动重试链，不代表永久拒绝；网关不会主动重新发送请求。
   此提示不能保证客户端外层停止重试；忽略提示的客户端在冷却到期后仍可能开始下一轮。
+- 对达到 `retry.bigBodyBytes` 的 Claude 主对话，`sameRequest.largeUnavailableMaxPosts` 默认是 `3`。
+  同一指纹连续三次 POST 最终收到上游 HTTP 429 或 503，且错误表示服务暂不可用、没有配额语义或等待指示时，
+  网关返回 `x-should-retry: false` 和恢复时间。每次 POST 的内部尝试只算一次。期间相同请求快速返回此前的错误，
+  日志标记 `largeRequestUnavailable=true`，本地拦下的 POST 记录 `attempts=0`、`errorOrigin=gateway`。
+  `sameRequest.cooldownMs` 控制暂停时长，原有的 10 分钟总预算继续计时。设 `largeUnavailableMaxPosts=0` 可关闭此保护。
+  可以等上游恢复后重试，也可以 `/compact` 后发送新内容。请求体大小仅用于衡量重复传输的成本。
+  大请求失败日志中的 `bodyBytes`、`previousBodyBytes`、`previousFirstEventMs` 和 `previousContextTokens`
+  可用于对照当前转发体积与同会话、同模型、同类请求最近一次返回用量时的实测数据。
 - 如需立即手动恢复单个请求，可用日志中的指纹调用下面的接口；不改动其他请求、key 或会话。
   指纹无效返回 400、不存在返回 404、前缀冲突或请求仍在执行返回 409。
   重启或调用 `/__gateway/reset` 仍可清除全部内存预算。
@@ -1052,6 +1076,11 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8787/__gateway/requests/re
 失败日志的 `upstreamHttpStatus` 是实际收到的 HTTP 状态（未收到为 JSON `null`），
 `upstreamHttpReceived=false` 会明确显示没有收到响应头；`gatewayStatus` 是映射给客户端的状态，
 `transportCode` 保留如 `ECONNRESET` 的错误码。因此 `transport + null + 502` 不代表上游返回了 HTTP 502。
+同一请求的真实上游 HTTP 错误另外记录在 `upstreamFailureCount`、`lastUpstreamHttpStatus` 和
+`lastUpstreamError` 中；只统计实际收到的 4xx/5xx，不把本地超时、HTTP 200 后超时或重复返回
+缓存错误计入次数。最终错误会保留这段历史，避免最后的本地 504 掩盖此前连续的上游 429。
+标准 Anthropic 错误需要补充历史或停止说明时保留原错误类型和其他字段，在 `error.message`
+追加说明，并在 `error.gateway` 提供结构化诊断。
 重试决策同时记录 `retryBudgetScope=request-elapsed|network-recovery`、`retryBudgetMs`、
 `retryBudgetElapsedMs`、`retryRemainingMs` 和 `requestRemainingMs`；最后一项是客户端、辅助请求和
 共享请求截止时间的最小剩余值，内部重试预算耗尽不等于跨客户端的 10 分钟预算耗尽。
@@ -1073,6 +1102,6 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8787/__gateway/requests/re
 
 - `config.json` 里有 Key，已加入 `.gitignore`，别提交。
 - 只在首个 token 之前重试；已经开始推流后不会重试（避免客户端收到重复内容）。
-- `/v1/messages` 全模型返回 503 `Service Unavailable` 时，问题在中转侧（key 的分组没有可用 Claude 渠道），网关只能快速失败并把原因写清楚，改本地配置无效。
+- `/v1/messages` 返回真实上游 503 `Service Unavailable`，表示该次上游调用未能提供服务；分组配置、容量和渠道故障需进一步核对。网关保留错误，默认不会因此封锁模型的后续请求。
 - 重试也会消耗上游限额；普通故障由 `maxAttempts` 限次，令牌限流默认最多尝试 2 次，并受总耗时预算约束。
 - 这是本地工具，默认只监听 `127.0.0.1`，不要改成 `0.0.0.0` 暴露到公网。

@@ -728,3 +728,189 @@ test('cache diagnostics distinguish zero cached tokens from an upstream that omi
   assert.equal(recent[0].usage.uncachedInputTokens, 123);
   assert.equal(Object.hasOwn(recent[1].usage, 'cachedInputTokens'), false);
 });
+
+test('model cooldown is not reopened by concurrent failures arriving after its deadline', { timeout: 15000 }, async (t) => {
+  const held = new Map();
+  let signalArrived;
+  const allArrived = new Promise((resolve) => { signalArrived = resolve; });
+  const labels = ['first concurrent request', 'second concurrent request', 'third concurrent request'];
+  const request = (label) => ({ ...claudeRequest, messages: [{ role: 'user', content: label }] });
+  const gw = await fixture(t, (res, req) => {
+    const label = req.body.messages[0].content;
+    if (labels.includes(label)) {
+      held.set(label, res);
+      if (held.size === labels.length) signalArrived();
+    } else anthropicSuccess(res, req.body);
+  }, {
+    retry: { maxAttempts: 1, channelMaxAttempts: 1 },
+    model: { cooldownMs: 300, maxCooldownMs: 2400, fallback: [] },
+    timeout: { anthropicFirstEventMs: 10000, anthropicHeadersMs: 10000 },
+  });
+  const pending = labels.map((label) => gw.post(request(label), { path: '/v1/messages' }));
+  await allArrived;
+  jsonError(held.get(labels[0]), { type: 'error', message: 'Service Unavailable' }, 429);
+  const first = await pending[0];
+  assert.equal(first.status, 429);
+  await first.text();
+
+  const cooling = await gw.post(request('check current cooldown'), { path: '/v1/messages' });
+  assert.equal(cooling.status, 503);
+  const retryAfter = Number(cooling.headers.get('retry-after'));
+  assert.ok(Number.isFinite(retryAfter) && retryAfter > 0);
+  await cooling.text();
+  assert.equal(gw.requests.length, 3, 'the cooldown check must not reach upstream');
+  await delay(retryAfter * 1000 + 20);
+
+  for (const label of labels.slice(1)) {
+    jsonError(held.get(label), { type: 'error', message: 'Service Unavailable' }, 429);
+  }
+  for (const pendingResponse of pending.slice(1)) {
+    const response = await pendingResponse;
+    assert.equal(response.status, 429);
+    await response.text();
+  }
+  const recovered = await gw.post(request('new request after cooldown'), { path: '/v1/messages' });
+  assert.equal(recovered.status, 200, 'old in-flight failures must not extend or reopen the expired cooldown');
+  assert.match(await recovered.text(), /message_stop/);
+  assert.equal(gw.requests.length, 4);
+});
+
+test('model cooldown responses identify the local decision and preserve the real upstream error', async (t) => {
+  const cooldownMs = 3100;
+  const gw = await fixture(t, (res) => {
+    jsonError(res, { type: 'error', message: 'Service Unavailable' }, 429);
+  }, {
+    retry: { maxAttempts: 1, channelMaxAttempts: 1 },
+    model: { cooldownMs, maxCooldownMs: 12000, fallback: [] },
+  });
+  const failed = await gw.post(claudeRequest, { path: '/v1/messages' });
+  assert.equal(failed.status, 429);
+  assert.ok(Number(failed.headers.get('retry-after')) >= Math.ceil(cooldownMs / 1000),
+    'the triggering upstream failure must advertise the model cooldown rounded up to seconds');
+  await failed.text();
+  const cooling = await gw.post({ ...claudeRequest, messages: [{ role: 'user', content: 'another request' }] },
+    { path: '/v1/messages' });
+  assert.equal(cooling.status, 503);
+  const { error } = await cooling.json();
+  assert.match(error.message, /模型.*冷却/);
+  assert.doesNotMatch(error.message, /上游\s*503|get_channel_failed/);
+  assert.equal(error.errorOrigin, 'gateway');
+  assert.equal(error.upstreamHttpStatus, 429);
+  assert.equal(error.lastUpstreamError, 'Service Unavailable');
+  assert.equal(error.attempts, 0);
+  assert.equal(gw.requests.length, 1);
+});
+
+test('model cooldown clears on a concurrent success and ignores older failures after recovery', { timeout: 15000 }, async (t) => {
+  const held = new Map();
+  let signalArrived;
+  const allArrived = new Promise((resolve) => { signalArrived = resolve; });
+  const labels = ['first failing request', 'concurrent successful request', 'late failing request'];
+  const request = (label) => ({ ...claudeRequest, messages: [{ role: 'user', content: label }] });
+  const gw = await fixture(t, (res, req) => {
+    const label = req.body.messages[0].content;
+    if (labels.includes(label)) {
+      held.set(label, { res, body: req.body });
+      if (held.size === labels.length) signalArrived();
+    } else anthropicSuccess(res, req.body);
+  }, {
+    retry: { maxAttempts: 1, channelMaxAttempts: 1 },
+    model: { cooldownMs: 3000, maxCooldownMs: 12000, fallback: [] },
+    timeout: { anthropicFirstEventMs: 10000, anthropicHeadersMs: 10000 },
+  });
+  const pending = labels.map((label) => gw.post(request(label), { path: '/v1/messages' }));
+  await allArrived;
+  jsonError(held.get(labels[0]).res, { type: 'error', message: 'Service Unavailable' }, 429);
+  const failed = await pending[0];
+  assert.equal(failed.status, 429);
+  await failed.text();
+  const cooling = await gw.post(request('check cooldown before recovery'), { path: '/v1/messages' });
+  assert.equal(cooling.status, 503);
+  await cooling.text();
+  assert.equal(gw.requests.length, 3);
+
+  const successful = held.get(labels[1]);
+  anthropicSuccess(successful.res, successful.body);
+  const recovered = await pending[1];
+  assert.equal(recovered.status, 200);
+  assert.match(await recovered.text(), /message_stop/);
+  jsonError(held.get(labels[2]).res, { type: 'error', message: 'Service Unavailable' }, 429);
+  const lateFailure = await pending[2];
+  assert.equal(lateFailure.status, 429);
+  await lateFailure.text();
+  const next = await gw.post(request('new request after recovery'), { path: '/v1/messages' });
+  assert.equal(next.status, 200, 'an older failure must not undo a successful recovery');
+  assert.match(await next.text(), /message_stop/);
+  assert.equal(gw.requests.length, 4);
+});
+
+test('Claude same-route backoff grows between unavailable retries without changing key or session', { timeout: 10000 }, async (t) => {
+  const failuresSentAt = [];
+  const gw = await fixture(t, (res, req, requests) => {
+    if (requests.length <= 2) {
+      failuresSentAt.push(Date.now());
+      jsonError(res, { type: 'error', message: 'Service Unavailable' }, 429);
+    } else anthropicSuccess(res, req.body);
+  }, {
+    retry: { maxAttempts: 3, channelMaxAttempts: 3, baseDelayMs: 80, maxDelayMs: 400,
+      jitterRatio: 0, channelDelayMs: 10, anthropicMinAttemptMs: 0, anthropicRotateOnUnavailable: false },
+  });
+  const response = await gw.post(claudeRequest, { path: '/v1/messages' });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /message_stop/);
+  assert.equal(gw.requests.length, 3);
+  const [first, second, third] = gw.requests;
+  assert.ok(second.at - failuresSentAt[0] >= 60, 'first retry must use the 80ms backoff, not the 10ms channel-switch delay');
+  assert.ok(third.at - failuresSentAt[1] >= 140, 'second retry must grow to a 160ms backoff');
+  assert.equal(first.headers.authorization, 'Bearer sk-bad-key');
+  for (const request of gw.requests) {
+    assert.equal(request.headers.authorization, first.headers.authorization);
+    assert.equal(request.headers['x-api-key'], first.headers['x-api-key']);
+    assert.equal(request.headers.session_id, first.headers.session_id);
+    assert.deepEqual(request.body.metadata, first.body.metadata);
+  }
+  const stats = await gw.stats();
+  assert.equal(stats.keySwitches, 0);
+  assert.equal(stats.sessions.rotations, 0);
+});
+
+test('model cooldown is disabled by default and repeated client requests retain real upstream failures', async (t) => {
+  const gw = await fixture(t, (res) => {
+    jsonError(res, { type: 'error', message: 'Service Unavailable' }, 429);
+  }, { retry: { maxAttempts: 2, channelMaxAttempts: 2, anthropicMinAttemptMs: 0 } });
+  for (let i = 0; i < 3; i++) {
+    const response = await gw.post(claudeRequest, { path: '/v1/messages' });
+    assert.equal(response.status, 429, 'a previous unavailable response must not turn the next POST into a local 503');
+    assert.equal(response.headers.get('x-gateway-error-origin'), 'upstream');
+    assert.equal(response.headers.get('x-gateway-attempts'), '2');
+    assert.equal(response.headers.get('retry-after'), null, 'no model cooldown may invent an upstream retry hint');
+    const { error } = await response.json();
+    assert.match(error.message, /Service Unavailable/);
+    assert.doesNotMatch(error.message, /模型.*冷却|上游\s*503|get_channel_failed/);
+    assert.equal(gw.requests.length, (i + 1) * 2, 'every client POST must reach the upstream after the earlier failure');
+  }
+});
+
+test('disabled model cooldown preserves upstream Retry-After and waits before an internal retry', { timeout: 10000 }, async (t) => {
+  let firstFailureSentAt;
+  const gw = await fixture(t, (res, req, requests) => {
+    if (requests.length === 1) firstFailureSentAt = Date.now();
+    res.setHeader('retry-after', requests.length === 1 ? '1' : '7');
+    jsonError(res, { type: 'error', message: 'Service Unavailable' }, 429);
+  }, {
+    model: { cooldownMs: 0 },
+    retry: { maxAttempts: 2, channelMaxAttempts: 2, anthropicMinAttemptMs: 0,
+      baseDelayMs: 10, maxDelayMs: 20, jitterRatio: 0 },
+  });
+  const response = await gw.post(claudeRequest, { path: '/v1/messages' });
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('x-gateway-error-origin'), 'upstream');
+  assert.equal(response.headers.get('x-gateway-attempts'), '2');
+  assert.ok(Number(response.headers.get('retry-after')) >= 7, 'the final upstream wait must not be removed or shortened');
+  assert.match((await response.json()).error.message, /Service Unavailable/);
+  assert.equal(gw.requests.length, 2);
+  assert.ok(gw.requests[1].at - firstFailureSentAt >= 950,
+    'the upstream one-second wait must override the local 20ms backoff cap');
+  assert.equal(gw.requests[1].headers.authorization, gw.requests[0].headers.authorization);
+  assert.equal(gw.requests[1].headers.session_id, gw.requests[0].headers.session_id);
+});

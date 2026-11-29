@@ -242,6 +242,65 @@ test('gateway returns complete streamed and assembled responses while upstream l
   assert.match(f.output(), /terminalToFinishMs=/);
 });
 
+test('disabled idle timeout keeps an established SSE stream open beyond prefill and request budgets', async (t) => {
+  const f = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(start);
+    const timer = setTimeout(() => res.end(message('after silence').slice(start.length)), 260);
+    t.after(() => clearTimeout(timer));
+  }, {
+    retry: { sameRequest: { maxElapsedMs: 140 } },
+    timeout: { idleMs: 0, anthropicFirstEventMs: 120, anthropicHeadersMs: 120 },
+  });
+  const response = await f.post({ stream: true }, { 'x-stainless-timeout': '0.18' });
+  assert.equal(response.status, 200);
+  const body = await response.text();
+  assert.match(body, /after silence/);
+  assert.match(body, /message_stop/);
+  assert.doesNotMatch(body, /event: error/);
+  assert.equal(f.requests(), 1);
+  await delay(30);
+  assert.ok(f.logs().some((entry) => entry.msg === '← 流结束 completed'));
+  assert.ok(!f.logs().some((entry) => entry.msg === '推流空闲超时，断开连接'));
+});
+
+test('a positive idle timeout still ends an established stalled SSE stream', async (t) => {
+  const f = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(start);
+  }, { timeout: { idleMs: 70 } });
+  const response = await f.post({ stream: true });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /event: error/);
+  assert.equal(f.requests(), 1);
+  await delay(30);
+  const final = f.logs().find((entry) => entry.msg === '← 流结束 truncated');
+  assert.equal(final.streamEndReason, 'idle-timeout');
+  assert.ok(f.logs().some((entry) => entry.msg === '推流空闲超时，断开连接'));
+});
+
+test('disabled idle timeout still releases upstream when the streaming client aborts', async (t) => {
+  const f = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(start);
+  }, { timeout: { idleMs: 0 } });
+  const controller = new AbortController();
+  const response = await f.post({ stream: true }, {}, controller.signal);
+  assert.equal(response.status, 200);
+  const pendingBody = response.text().catch((err) => err);
+  await delay(70);
+  assert.equal(f.closed(), 0);
+  controller.abort();
+  const bodyError = await pendingBody;
+  assert.equal(bodyError.name, 'AbortError');
+  for (let i = 0; i < 50 && !f.closed(); i++) await delay(10);
+  assert.equal(f.closed(), 1);
+  assert.equal(f.requests(), 1);
+  await delay(30);
+  assert.ok(f.logs().some((entry) => entry.msg === '← 流结束 client-closed'));
+  assert.ok(!f.logs().some((entry) => entry.msg === '← 流结束 truncated'));
+});
+
 test('gateway rejects truncated auxiliary responses and does not invent a successful classifier answer', async (t) => {
   const f = await fixture(t, (res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -325,6 +384,141 @@ test('gateway bounds repeated identical requests across client retries, isolatin
   const resetResponse = await f.post(body);
   await resetResponse.text();
   assert.equal(f.requests(), before + 2);
+});
+
+test('client retries with insufficient shared time preserve the upstream error and fixed recovery time', async (t) => {
+  const maxElapsedMs = 2000;
+  const cooldownMs = 500;
+  const upstreamError = { type: 'error', request_id: 'upstream-capacity-test',
+    error: { type: 'error', message: 'Service Unavailable', code: 'capacity_busy' } };
+  const f = await fixture(t, (res, n) => {
+    if (n === 1 || n === 3) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ type: 'message', content: [{ type: 'text', text: 'pong' }] }));
+    }
+    if (n === 2) {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(upstreamError));
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(message());
+  }, { retry: { anthropicMinAttemptMs: 1200, sameRequest: { maxElapsedMs, cooldownMs } },
+    preflight: { enabled: true, minBodyBytes: 1, ttlMs: 0, timeoutMs: 1000 },
+    timeout: { anthropicFirstEventMs: 3000, anthropicHeadersMs: 3000 } });
+  const request = { stream: true };
+  const first = await f.post(request);
+  assert.equal(first.status, 429);
+  await first.text();
+  let entered;
+  for (let i = 0; i < 50 && !entered; i++) {
+    entered = f.logs().find((entry) => entry.sameRequestCount === 1 && entry.msg.startsWith('→'));
+    if (!entered) await delay(10);
+  }
+  assert.ok(entered, f.output());
+  const startedAt = Date.parse(entered.ts) - entered.sameRequestElapsedMs;
+  await delay(Math.max(0, startedAt + 1000 - Date.now()));
+  const retryAt = new Date(startedAt + maxElapsedMs + cooldownMs).toISOString();
+  let previousWait = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const blocked = await f.post(request, { 'x-stainless-retry-count': String(i + 1) });
+    assert.equal(blocked.status, 429);
+    assert.equal(blocked.headers.get('x-gateway-attempts'), '0');
+    assert.equal(blocked.headers.get('x-should-retry'), 'false');
+    assert.equal(blocked.headers.get('x-gateway-error-origin'), 'upstream');
+    assert.equal(blocked.headers.get('x-gateway-retry-at'), retryAt);
+    const body = await blocked.json();
+    assert.equal(body.request_id, upstreamError.request_id);
+    assert.equal(body.error.type, upstreamError.error.type);
+    assert.equal(body.error.code, upstreamError.error.code);
+    assert.match(body.error.message, /Service Unavailable/);
+    assert.match(body.error.message, /剩余时间不足/);
+    assert.match(body.error.message, /当前请求未转发/);
+    assert.doesNotMatch(body.error.message, /总等待预算已耗尽|本次请求等待时限已到/);
+    assert.equal(body.error.gateway.failureFromPreviousRequest, true);
+    assert.equal(body.error.gateway.requestBudgetInsufficient, true);
+    assert.equal(body.error.gateway.requestBudgetExhausted, false);
+    assert.equal(body.error.gateway.upstreamFailureCount, 1);
+    assert.equal(body.error.gateway.lastUpstreamHttpStatus, 429);
+    assert.match(body.error.gateway.lastUpstreamError, /Service Unavailable/);
+    assert.equal(body.error.gateway.retryAvailableAt, retryAt);
+    const wait = Number(blocked.headers.get('x-gateway-cooldown-ms'));
+    assert.equal(wait, body.error.gateway.cooldownRemainingMs);
+    assert.ok(wait > cooldownMs && wait <= previousWait);
+    previousWait = wait;
+    await delay(20);
+  }
+  // The first call sent one probe and one real request. Cached rejections send neither.
+  assert.equal(f.requests(), 2);
+  await delay(Math.max(0, startedAt + maxElapsedMs - Date.now()) + 30);
+  const exhausted = await f.post(request);
+  assert.equal(exhausted.status, 429);
+  assert.equal(exhausted.headers.get('x-gateway-retry-at'), retryAt);
+  const exhaustedBody = await exhausted.json();
+  assert.equal(exhaustedBody.error.gateway.requestBudgetExhausted, true);
+  assert.equal(exhaustedBody.error.gateway.upstreamFailureCount, 1);
+  assert.match(exhaustedBody.error.message, /总等待预算已耗尽/);
+  assert.equal(f.requests(), 2);
+  await delay(Math.max(0, Date.parse(retryAt) - Date.now()) + 30);
+  const recovered = await f.post(request);
+  assert.equal(recovered.status, 200);
+  assert.match(await recovered.text(), /message_stop/);
+  assert.equal(f.requests(), 4);
+});
+
+test('a later no-header timeout retains real upstream errors without double-counting cached failures', async (t) => {
+  const f = await fixture(t, (res, n) => {
+    if (n <= 2) {
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ type: 'error', error: { type: 'error', message: 'Service Unavailable' } }));
+    }
+  }, { retry: { maxElapsedMs: 30, anthropicMinAttemptMs: 80,
+    sameRequest: { maxElapsedMs: 800, cooldownMs: 500 } } });
+  const request = { stream: true };
+  for (let i = 0; i < 2; i++) {
+    const upstreamFailure = await f.post(request);
+    assert.equal(upstreamFailure.status, 429);
+    await upstreamFailure.text();
+  }
+  const timeout = await f.post(request);
+  assert.equal(timeout.status, 504);
+  assert.equal(timeout.headers.get('x-gateway-attempts'), '1');
+  assert.equal(timeout.headers.get('x-gateway-error-origin'), 'gateway');
+  assert.equal(timeout.headers.get('x-should-retry'), 'false');
+  const body = await timeout.json();
+  assert.match(body.error.message, /未收到上游 HTTP 响应头/);
+  assert.match(body.error.message, /429/);
+  assert.match(body.error.message, /Service Unavailable/);
+  assert.equal(body.error.gateway.upstreamHttpStatus, null);
+  assert.equal(body.error.gateway.upstreamHttpReceived, false);
+  assert.equal(body.error.gateway.upstreamFailureCount, 2);
+  assert.equal(body.error.gateway.lastUpstreamHttpStatus, 429);
+  assert.match(body.error.gateway.lastUpstreamError, /Service Unavailable/);
+  assert.equal(body.error.gateway.requestBudgetExhausted, true);
+  assert.equal(f.requests(), 3);
+  const blocked = await f.post(request);
+  assert.equal(blocked.status, 504);
+  assert.equal(blocked.headers.get('x-gateway-attempts'), '0');
+  const blockedBody = await blocked.json();
+  assert.equal(blockedBody.error.gateway.upstreamFailureCount, 2);
+  assert.equal(blockedBody.error.gateway.lastUpstreamHttpStatus, 429);
+  assert.equal(blockedBody.error.gateway.upstreamHttpStatus, null);
+  assert.equal(f.requests(), 3);
+  await delay(30);
+  const final = f.logs().filter((entry) => entry.msg === '请求最终失败').at(-1);
+  assert.equal(final.upstreamFailureCount, 2);
+  assert.equal(final.lastUpstreamHttpStatus, 429);
+  assert.equal(final.upstreamHttpStatus, null);
+});
+
+test('the first attempt is allowed even when its shared budget is shorter than the retry minimum', async (t) => {
+  const f = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(message());
+  }, { retry: { anthropicMinAttemptMs: 1000, sameRequest: { maxElapsedMs: 400 } } });
+  const response = await f.post({ stream: true });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /message_stop/);
+  assert.equal(f.requests(), 1);
 });
 
 test('non-stream JSON body stalls are bounded after response headers', async (t) => {
@@ -428,16 +622,21 @@ test('an actual upstream HTTP 502 does not open a transport recovery window', as
   assert.equal(final.retryBudgetScope, 'request-elapsed');
 });
 
-test('disconnect after output begins is reported without replay', async (t) => {
+test('upstream reset after output begins is reported without replay when idle timeout is disabled', async (t) => {
   const f = await fixture(t, (res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(start);
     setTimeout(() => res.destroy(), 50);
-  }, recoveryConfig);
+  }, deepMerge(recoveryConfig, { timeout: { idleMs: 0 } }));
   const response = await f.post({ stream: true });
   assert.equal(response.status, 200);
   assert.match(await response.text(), /event: error/);
   assert.equal(f.requests(), 1);
+  await delay(30);
+  const final = f.logs().find((entry) => entry.msg === '← 流结束 truncated');
+  assert.equal(final.streamEndReason, 'upstream-error');
+  const transport = f.logs().find((entry) => entry.msg === '上游流异常');
+  assert.equal(transport.code, 'ECONNRESET');
 });
 
 test('fixed cooldown admits the same request again and reports no-header timeout precisely', async (t) => {
