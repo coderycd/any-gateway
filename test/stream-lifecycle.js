@@ -417,7 +417,8 @@ test('client retries with insufficient shared time preserve the upstream error a
   assert.ok(entered, f.output());
   const startedAt = Date.parse(entered.ts) - entered.sameRequestElapsedMs;
   await delay(Math.max(0, startedAt + 1000 - Date.now()));
-  const retryAt = new Date(startedAt + maxElapsedMs + cooldownMs).toISOString();
+  const approximateRetryAt = startedAt + maxElapsedMs + cooldownMs;
+  let retryAt;
   let previousWait = Infinity;
   for (let i = 0; i < 3; i++) {
     const blocked = await f.post(request, { 'x-stainless-retry-count': String(i + 1) });
@@ -425,24 +426,28 @@ test('client retries with insufficient shared time preserve the upstream error a
     assert.equal(blocked.headers.get('x-gateway-attempts'), '0');
     assert.equal(blocked.headers.get('x-should-retry'), 'false');
     assert.equal(blocked.headers.get('x-gateway-error-origin'), 'upstream');
-    assert.equal(blocked.headers.get('x-gateway-retry-at'), retryAt);
+    const reportedRetryAt = blocked.headers.get('x-gateway-retry-at');
+    if (!retryAt) {
+      retryAt = reportedRetryAt;
+      // Log timestamp and elapsed time are sampled separately; use the actual
+      // response deadline as the fixed reference rather than rounding a log.
+      assert.ok(Math.abs(Date.parse(retryAt) - approximateRetryAt) < 100);
+    }
+    assert.equal(reportedRetryAt, retryAt);
     const body = await blocked.json();
     assert.equal(body.request_id, upstreamError.request_id);
     assert.equal(body.error.type, upstreamError.error.type);
     assert.equal(body.error.code, upstreamError.error.code);
-    assert.match(body.error.message, /Service Unavailable/);
-    assert.match(body.error.message, /剩余时间不足/);
-    assert.match(body.error.message, /当前请求未转发/);
-    assert.doesNotMatch(body.error.message, /总等待预算已耗尽|本次请求等待时限已到/);
-    assert.equal(body.error.gateway.failureFromPreviousRequest, true);
-    assert.equal(body.error.gateway.requestBudgetInsufficient, true);
-    assert.equal(body.error.gateway.requestBudgetExhausted, false);
-    assert.equal(body.error.gateway.upstreamFailureCount, 1);
-    assert.equal(body.error.gateway.lastUpstreamHttpStatus, 429);
-    assert.match(body.error.gateway.lastUpstreamError, /Service Unavailable/);
-    assert.equal(body.error.gateway.retryAvailableAt, retryAt);
+    assert.equal(body.error.message, upstreamError.error.message);
+    assert.equal(body.gateway.failureFromPreviousRequest, true);
+    assert.equal(body.gateway.requestBudgetInsufficient, true);
+    assert.equal(body.gateway.requestBudgetExhausted, false);
+    assert.equal(body.gateway.upstreamFailureCount, 1);
+    assert.equal(body.gateway.lastUpstreamHttpStatus, 429);
+    assert.match(body.gateway.lastUpstreamError, /Service Unavailable/);
+    assert.equal(body.gateway.retryAvailableAt, retryAt);
     const wait = Number(blocked.headers.get('x-gateway-cooldown-ms'));
-    assert.equal(wait, body.error.gateway.cooldownRemainingMs);
+    assert.equal(wait, body.gateway.cooldownRemainingMs);
     assert.ok(wait > cooldownMs && wait <= previousWait);
     previousWait = wait;
     await delay(20);
@@ -454,9 +459,9 @@ test('client retries with insufficient shared time preserve the upstream error a
   assert.equal(exhausted.status, 429);
   assert.equal(exhausted.headers.get('x-gateway-retry-at'), retryAt);
   const exhaustedBody = await exhausted.json();
-  assert.equal(exhaustedBody.error.gateway.requestBudgetExhausted, true);
-  assert.equal(exhaustedBody.error.gateway.upstreamFailureCount, 1);
-  assert.match(exhaustedBody.error.message, /总等待预算已耗尽/);
+  assert.equal(exhaustedBody.gateway.requestBudgetExhausted, true);
+  assert.equal(exhaustedBody.gateway.upstreamFailureCount, 1);
+  assert.equal(exhaustedBody.error.message, upstreamError.error.message);
   assert.equal(f.requests(), 2);
   await delay(Math.max(0, Date.parse(retryAt) - Date.now()) + 30);
   const recovered = await f.post(request);

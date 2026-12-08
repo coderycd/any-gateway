@@ -7,12 +7,17 @@
     "baseUrl": "AT",
     "apiKey": "sk-在这里填你的Any Key",
     "apiKeys": [],
+    "antigravityApiKey": "",
     "keyRouting": null,
-    "keyCooldownMs": 60000,
-    "keyMaxCooldownMs": 600000,
+    "clientKeyRouting": {},
     "proxy": "",
     "anthropicBeta": "",
     "streamify": true
+  },
+  "gemini": {
+    "antigravityStreamViaGenerate": false,
+    "heartbeatMs": 15000,
+    "timeoutMs": 600000
   },
   "model": {
     "default": "gpt-6-astra",

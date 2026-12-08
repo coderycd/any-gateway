@@ -32,6 +32,9 @@ const { ModelContextCatalog, anthropicSessionId } = require('./lib/context');
 const { clientTimeoutMs, requestDeadline, RequestBudgetStore } = require('./lib/request-budget');
 const { RetryBudget, LatencyWindow } = require('./lib/retry-budget');
 const { ModelCooldown } = require('./lib/model-cooldown');
+const R = require('./lib/routing');
+const G = require('./lib/gemini');
+const { SSEMonitor } = require('./lib/sse');
 
 const cfg = loadConfig();
 const log = new Logger(cfg);
@@ -39,11 +42,9 @@ const sessions = new SessionStore(cfg, log);
 const requestBudgets = new RequestBudgetStore(cfg.retry.sameRequest);
 const retryLatency = new LatencyWindow({ ttlMs: cfg.session.stickyMs });
 const requestPolicies = new WeakMap();
+const geminiStreams = new WeakMap();
 // 多 key 池：429 / 渠道不可用时换 key 再试
-const keyPools = createKeyPools(cfg.upstream.keyList, cfg.upstream.keyRouting, {
-  cooldownMs: cfg.upstream.keyCooldownMs,
-  maxCooldownMs: cfg.upstream.keyMaxCooldownMs,
-});
+const keyPools = createKeyPools(cfg.upstream.keyList, cfg.upstream.keyRouting, cfg.upstream.clientKeyRouting, cfg.upstream.antigravityApiKey);
 const keys = keyPools.shared;
 
 const MAX_BODY_BYTES = 200 * 1024 * 1024;
@@ -149,14 +150,7 @@ function readBody(req, limit = MAX_BODY_BYTES) {
 }
 
 function buildTarget(rawUrl) {
-  const u = new URL(rawUrl, 'http://127.0.0.1');
-  let p = u.pathname;
-  // 客户端 base 可能写成 .../v1 也可能写成 .../v1/v1（Claude Code 会自己再拼 /v1/messages），
-  // 统一把前缀里的 /v1 全部剥掉，由 upstream.baseUrl 决定版本段
-  while (p === '/v1' || p.startsWith('/v1/')) {
-    p = p === '/v1' ? '' : p.slice(3);
-  }
-  return new URL(cfg.upstream.baseUrl + p + (u.search || ''));
+  return R.buildTarget(cfg.upstream.baseUrl, rawUrl);
 }
 
 const DROP_RESP_HEADERS = new Set([
@@ -247,36 +241,29 @@ function isRateLimit(out) {
   return out.rateLimited === true || (out.kind === 'status' && out.status === 429);
 }
 
-// AT 的"限流"不止 429：渠道被打爆时返回 500 + get_channel_failed / 负载已达上限，
-// 这类失败换号（换会话 ID）是有用的，必须切。
+// These markers report a failure for this request. They do not establish
+// whether another key, model, session or backend channel is available.
 const CHANNEL_FAIL_RE =
-  /get_channel_failed|channel[\s_-]?fail|no available channel|no available channels|无可用渠道|渠道.*(失败|不可用)|负载(已经)?达到上限|当前分组.*(饱和|上限)|rate[\s_-]?limit|too many requests|429/i;
+  /get_channel_failed|channel[\s_-]?fail|service\s*unavailable|no available channel|no available channels|无可用渠道|渠道.*(失败|不可用)|负载(已经)?达到上限|当前分组.*(饱和|上限)/i;
 
 function isChannelFailure(out) {
   if (!['status', 'json-error', 'stream-error'].includes(out.kind)) return false;
+  if (out.modelNotFound) return false;
   // A TPM failure is not evidence that the entire model has no channels.
   if (isRateLimit(out) && !isNoChannel(out)) return false;
-  if (out.status === 429 || out.status === 503) return true;
+  if (out.status === 503) return true;
   return CHANNEL_FAIL_RE.test(out.semanticErrorText || out.errorText || '');
 }
 
-// 中转把"模型整体没容量"也塞进 429 里，body 是 {"error":{"message":"Service Unavailable"}}，
-// 完全没有配额语义。这种失败换 key 是白换：换多少把都是同一句 Service Unavailable。
+// Only describes this failed request; never infer model-wide capacity.
 const NO_CHANNEL_RE =
   /service\s*unavailable|no\s+available\s+channel|get_channel_failed|无可用渠道|渠道.{0,6}(不可用|失败|饱和)|模型.{0,6}(不可用|无渠道)/i;
-// 带这些字样才是真的"这把 key 没额度/被限流"，冷却 key 才有意义
-const QUOTA_RE =
-  /quota|insufficient|balance|余额|额度|exceeded|tokens?\s*per\s*min|requests?\s*per\s*min|\brpm\b|\btpm\b|rate[_\s-]?limit/i;
-
-/**
- * 「模型没容量」判定：这类失败不冷却 key，只冷却模型。
- * 以前不区分，导致 haiku 分类请求的 429 把两把 key 全局锁 600s，
- * 之后所有模型的所有请求都快速失败 —— 日志里那段 wait=594s 的死锁就是这么来的。
- */
 function isNoChannel(out) {
   if (!['status', 'json-error', 'stream-error'].includes(out.kind)) return false;
   const text = out.semanticErrorText || out.errorText || '';
-  if (QUOTA_RE.test(text)) return false;
+  if (out.channelAggregate) return true;
+  if (out.rateLimited && !NO_CHANNEL_RE.test(text)) return false;
+  if (out.tokenRateLimited) return false;
   if (out.status === 503) return true;
   return NO_CHANNEL_RE.test(text);
 }
@@ -294,7 +281,7 @@ function upstreamHint(out) {
   const text = out.errorText || '';
   // Cloudflare 52x：源站没给出有效响应，跟本地配置无关
   if (/^52[0-4]$/.test(String(out.status || ''))) {
-    return '上游源站返回 Cloudflare 52x（源站超时/崩溃/被限流），属中转侧故障：等几十秒再试，或换 key / 分组';
+    return `上游返回 HTTP ${out.status}，具体原因以上游响应正文及请求 ID 为准`;
   }
   if (!isTLSFailure(text)) return '';
   return 'TLS 握手被拒绝：常见于域名已停用（如 Cloudflare 1001）、需要走代理、或本地网络拦截。用 --check 看 proxy 是否为空，必要时在 config.json 填 upstream.proxy';
@@ -526,13 +513,20 @@ async function preflightChannel({ id, modelName, modelKey, target, req, isAnth, 
 async function proxy(req, res, url) {
   const id = reqId();
   const startedAt = Date.now();
-  const target = buildTarget(req.url);
+  let target = buildTarget(req.url);
   const isAnth = T.isAnthropicPath(url.pathname);
-  const keyProtocol = isAnth || (/\/models(?:\/|$)/.test(url.pathname) && req.headers['anthropic-version'])
-    ? 'anthropic' : 'openai';
+  // 协议决定请求体/认证头的处理；客户端身份独立决定是否使用 Antigravity 专用 Key 池。
+  const isGemini = R.isGeminiPath(url.pathname);
+  const client = R.clientKind(req.headers);
+  const sessionTransport = isAnth || (!isGemini && client !== 'antigravity');
+  const geminiBridge = G.shouldBridge(cfg, client, req.method, url.pathname);
+  if (geminiBridge) target = G.generateTarget(target);
+  const keyProtocol = keyPools.routeForClient(client, R.keyProtocol(url.pathname, req.headers, isAnth, cfg.upstream.keyRouting));
   const keys = keyPools.forProtocol(keyProtocol);
   const recordsResponseRoute = req.method === 'POST' && /\/responses(?:\/compact)?\/?$/.test(url.pathname);
-  const forcedModel = T.forcedModel(cfg, isAnth);
+  const forcedModel = isGemini ? '' : T.forcedModel(cfg, isAnth);
+  // 已配置网关 Key 时，每轮在请求头注入选中的凭据，避免 URL 中的旧 key 与它冲突。
+  if (isGemini && keys.size) target.searchParams.delete('key');
 
   let bodyBuf = await readBody(req);
   const originalBodyHash = crypto.createHash('sha256').update(bodyBuf).digest('hex');
@@ -541,18 +535,23 @@ async function proxy(req, res, url) {
     stats.total++;
     stats.failed++;
     log.error(id, '当前客户端未分配独立 API Key，拒绝借用其他客户端的 key', { protocol: keyProtocol });
-    return sendSynthetic(res, 503, `${keyProtocol} 未分配独立 API Key，请配置 upstream.keyRouting。`,
+    return sendSynthetic(res, 503, keyProtocol === 'antigravity'
+      ? 'Antigravity 未填写 API Key，请配置 upstream.antigravityApiKey。'
+      : `${keyProtocol} 未分配独立 API Key，请配置 upstream.keyRouting。`,
       { attempts: 0, id, code: 'client_key_pool_empty' }, isAnth);
   }
 
   // 1) 模型兜底 / 别名 / 强制改写
+  // Gemini 原生模型位于 URL 中，保留 contents / generationConfig，不向请求体注入 model。
   const requestedModel = json && json.model ? String(json.model) : '';
-  if (json) {
+  if (json && !isGemini) {
     T.applyModel(json, cfg, isAnth);
     // 改了模型就必须重建 bodyBuf —— 否则只改了内存里的 json，发出去的还是原模型名
     if (String(json.model || '') !== requestedModel) bodyBuf = Buffer.from(JSON.stringify(json));
   }
-  const modelName0 = json && json.model ? String(json.model) : '';
+  // 原生模型只从路径读取用于诊断和重试统计；这里不按 OpenAI 别名或强制模型改写 URL。
+  const nativeModel = isGemini ? (/\/models\/([^/:]+)(?::|\/|$)/.exec(url.pathname) || [])[1] : '';
+  const modelName0 = nativeModel || (json && json.model ? String(json.model) : '');
   let modelName = modelName0;
 
   // 仅对识别到明确压缩信号的请求补输出预算；正文长度和无 tools 都不能证明是压缩。
@@ -589,8 +588,8 @@ async function proxy(req, res, url) {
     bodyBuf = Buffer.from(JSON.stringify(json));
   }
 
-  // 上游没有 /v1/messages/count_tokens（回 404 Invalid URL），但 Claude Code 靠它判断
-  // 上下文占用了多少、该不该压缩。本地估一个返回，别让客户端拿着 404 退回粗估。
+  // This compatibility result is a local estimate, not observed upstream
+  // usage or a declaration that the upstream lacks the count_tokens endpoint.
   if (isCountTokens) {
     const est = T.estimateInputTokens(json || {});
     stats.total++;
@@ -603,6 +602,7 @@ async function proxy(req, res, url) {
     res.writeHead(200, {
       'content-type': 'application/json',
       'content-length': String(payload.length),
+      'x-gateway-data-origin': 'gateway-estimate',
     });
     res.end(payload);
     return;
@@ -617,7 +617,7 @@ async function proxy(req, res, url) {
     : cfg.image.thresholdBytes;
   const imageCount = json ? T.countImages(json) : 0;
   let imageInfo = null;
-  if (json && cfg.image.enabled && (cfg.image.always || bodyBuf.length >= imgThreshold)) {
+  if (json && !isGemini && cfg.image.enabled && (cfg.image.always || bodyBuf.length >= imgThreshold)) {
     const r = await T.compressImages(json, cfg, log);
     if (r.changed) {
       imageInfo = r;
@@ -646,12 +646,15 @@ async function proxy(req, res, url) {
 
   const bd = json && Array.isArray(json.messages) ? T.bodyBreakdown(json) : null;
   const summary = T.summarizeRequest(json, bd);
+  if (nativeModel) summary.model = nativeModel;
   summary.path = url.pathname;
   // A compaction item in ordinary history is not a new compact operation.
   const isCompact = !!compactReason;
-  const expectStream =
+  // Gemini 用路径选择流式接口，不需要也不应在原生请求体中增加 stream 字段。
+  const expectStream = !geminiBridge && (
+    (isGemini && /:streamGenerateContent$/.test(url.pathname)) ||
     (req.headers['accept'] && String(req.headers['accept']).includes('text/event-stream')) ||
-    !!(json && json.stream === true);
+    !!(json && json.stream === true));
 
   // 3) 会话 ID
   const clientSession = (isAnth ? anthropicSessionId(json) : '') || T.getHeaderSession(req.headers);
@@ -675,7 +678,8 @@ async function proxy(req, res, url) {
   ], originalBodyHash) : null;
   const budgetEntry = requestBudgets.acquire(fingerprint);
   const bigBodyBytes = cfg.retry.bigBodyBytes || 1000000;
-  const deadlineAt = Math.min(clientDeadline, auxiliaryDeadline, budgetEntry ? budgetEntry.deadlineAt : Infinity);
+  const deadlineAt = Math.min(clientDeadline, auxiliaryDeadline, budgetEntry ? budgetEntry.deadlineAt : Infinity,
+    geminiBridge ? startedAt + cfg.gemini.timeoutMs : Infinity);
   const policy = { entry: budgetEntry, deadlineAt, clientTimeoutMs: clientTimeout,
     largeConversation: !!budgetEntry && req.method === 'POST' && requestKind === 'conversation' && bodyBuf.length >= bigBodyBytes,
     clientRetryCount: /^\d+$/.test(String(req.headers['x-stainless-retry-count'] || ''))
@@ -693,7 +697,7 @@ async function proxy(req, res, url) {
   let protectedKey = preserveRoute ? keys.byId(originalKeyId) : null;
   const replacementRoute = preserveRoute && !protectedKey && (keys.size > 0 || originalKeyId !== callerKeyId);
   if (replacementRoute) protectedKey = keys.peekNext(null, mkey(modelName)) || keys.entries[0];
-  let sessionId = sessions.resolve(clientSession, { preserve: preserveRoute });
+  let sessionId = sessionTransport ? sessions.resolve(clientSession, { preserve: preserveRoute }) : clientSession;
   if (isAnth && json && sessionId !== clientSession) {
     if (T.rotateAnthropicSession(json, sessionId)) bodyBuf = Buffer.from(JSON.stringify(json));
   }
@@ -719,7 +723,15 @@ async function proxy(req, res, url) {
     compact: isCompact || undefined,
     compactReason: compactReason || undefined,
     requestKind: isAnth ? requestKind : undefined,
-    keyPool: keyPools.isolated ? keyProtocol : undefined,
+    keyPool: keyPools.isolated || keyProtocol === 'antigravity' ? keyProtocol : undefined,
+    keyCandidates: client ? keys.labels().join(',') : undefined,
+    keyRoutingSource: client === 'antigravity' && cfg.upstream.antigravityApiKey ? 'antigravityApiKey'
+      : cfg.upstream.clientKeyRouting?.[client] ? 'clientKeyRouting' : undefined,
+    client: client || undefined,
+    upstreamPath: target.pathname,
+    geminiMode: geminiBridge ? 'generate-content' : undefined,
+    // 仅记录响应格式参数，不输出包含 API Key 的完整查询串。
+    upstreamAlt: isGemini ? target.searchParams.get('alt') || 'default' : undefined,
     streamify: streamify || undefined,
     images: imageCount || undefined,
     img: imageInfo ? `${imageInfo.count}张/-${(imageInfo.saved / 1024).toFixed(0)}KB` : undefined,
@@ -752,7 +764,7 @@ async function proxy(req, res, url) {
     stats.total++;
     stats.failed++;
     log.error(id, '熔断中，立即返回错误', { wait: `${waitSec}s`, upstream: publicBase(cfg.upstream.baseUrl) });
-    res.setHeader('retry-after', String(waitSec));
+    if (!res.headersSent) res.setHeader('retry-after', String(waitSec));
     return sendSynthetic(
       res,
       503,
@@ -767,7 +779,8 @@ async function proxy(req, res, url) {
 
   // ---- 模型降级链：主模型整体无渠道时，换备用模型顶上，而不是干等
   // 两种协议的降级链必须分开：把 gpt-* 塞进 Claude 请求会被上游 404
-  const fallbackList = forcedModel || preserveRoute ? [] : isAnth ? cfg.model.anthropicFallback : cfg.model.fallback;
+  // 现有降级逻辑改写 body.model，不能直接用于模型在 URL 中的 Gemini 原生请求。
+  const fallbackList = isGemini || forcedModel || preserveRoute ? [] : isAnth ? cfg.model.anthropicFallback : cfg.model.fallback;
   const triedModels = new Set();
   if (modelName) triedModels.add(modelName);
 
@@ -775,10 +788,9 @@ async function proxy(req, res, url) {
     const list = Array.isArray(fallbackList) ? fallbackList : [];
     return list
       .map((m) => String(m || '').trim())
-      // 协议不能串味：Claude 客户端绝不能收到 gpt-*（工具调用/thinking 语义完全不同，
-      // 换过去不是"降级"是"坏掉"），OpenAI 客户端也不能被塞 claude-*。
-      // 这里做硬过滤，配置写错了也不会生效。
-      .filter((m) => m && (isAnth ? !/^gpt/i.test(m) : !/^claude/i.test(m)))
+      // A model prefix is not evidence of supported wire protocols. Only use
+      // explicitly configured IDs and keep the original endpoint/protocol.
+      .filter(Boolean)
       .filter((m) => m !== from && !triedModels.has(m) && modelCoolingLeft(mkey(m)) <= 0);
   };
 
@@ -852,10 +864,10 @@ async function proxy(req, res, url) {
   };
   modelAttemptToken(modelName);
 
-  // 进请求时所有 key 都在冷却：直接告诉客户端还要等多久，别白试
-  // 只看当前模型：haiku 在冷却不代表 opus 也在冷却
-  const keyCooling = preserveRoute ? keys.coolingFor(protectedKey, mkey(modelName)) : keys.coolingLeft(mkey(modelName));
-  if (keyCooling > 0) {
+  const keyCoolingLeft = () => preserveRoute ? keys.coolingFor(protectedKey, mkey(modelName)) : keys.coolingLeft(mkey(modelName));
+  function rejectCoolingKey(attempts) {
+    const keyCooling = keyCoolingLeft();
+    if (keyCooling <= 0) return false;
     const waitSec = Math.ceil(keyCooling / 1000);
     stats.total++;
     stats.failed++;
@@ -865,16 +877,17 @@ async function proxy(req, res, url) {
       key: protectedKey ? protectedKey.label : undefined,
       wait: `${waitSec}s`,
     });
-    res.setHeader('retry-after', String(waitSec));
-    return sendSynthetic(
+    if (!res.headersSent) res.setHeader('retry-after', String(waitSec));
+    sendSynthetic(
       res,
       429,
       preserveRoute
         ? `会话的原 API Key 在 ${modelName} 上被上游限流，至少等待 ${waitSec} 秒。加密历史保持原 key/会话绑定。`
         : `所有 API Key 在 ${modelName} 上都被上游限流，至少等待 ${waitSec} 秒。不同 key 不一定拥有独立的上游额度。`,
-      { attempts: 0, id, keys: keys.labels(), model: modelName },
+      { attempts, id, keys: keys.labels(), model: modelName },
       isAnth
     );
+    return true;
   }
 
   // 可选探针仅作诊断。固定模型时直接转发完整请求，不另外发小包探测。
@@ -883,6 +896,7 @@ async function proxy(req, res, url) {
   // not run ahead of the shared-budget guard on a client retry.
   if (isAnth && !forcedModel && !isCountTokens && !budgetEntry?.lastFailure && Date.now() < deadlineAt &&
       pfCfg.enabled === true && bodyBuf.length >= (pfCfg.minBodyBytes || 200000)) {
+    if (rejectCoolingKey(0)) return;
     const pf = await preflightChannel({
       id,
       modelName,
@@ -913,14 +927,8 @@ async function proxy(req, res, url) {
   let attempts = 0;
   let maxAttempts = cfg.retry.maxAttempts;
 
-  // 传输体积影响重复上传的成本，与模型上下文容量分开处理。
-  if (bodyBuf.length >= bigBodyBytes && maxAttempts > 2) {
-    maxAttempts = Math.max(2, Math.ceil(cfg.retry.maxAttempts / 2));
-    log.debug(id, '按传输体积限制重试次数', {
-      body: `${(bodyBuf.length / 1024 / 1024).toFixed(2)}MB`,
-      maxAttempts: `${cfg.retry.maxAttempts}→${maxAttempts}`,
-    });
-  }
+  // Request size is not evidence of a model or upstream retry limit. Use the
+  // configured local attempt count without silently reducing it for big bodies.
 
   let rotated = false;
   let rotateReason = '';
@@ -930,8 +938,11 @@ async function proxy(req, res, url) {
   let channelFails = 0;
   let rateLimitFails = 0;
   let zombieFails = 0;
+  let lastAttemptKeyId = null;
   const attemptLog = [];
-  const retryBudgetMs = Math.max(0, Number(cfg.retry.maxElapsedMs) || 0);
+  // A unary generation can take longer than the ordinary 60 s retry window.
+  // This mode uses its bounded total deadline for both waiting and retries.
+  const retryBudgetMs = geminiBridge ? cfg.gemini.timeoutMs : Math.max(0, Number(cfg.retry.maxElapsedMs) || 0);
   const retryBudget = new RetryBudget({ startedAt, maxElapsedMs: retryBudgetMs,
     networkRecoveryMs: cfg.retry.networkRecoveryMs, deadlineAt });
   policy.retryBudget = retryBudget;
@@ -994,13 +1005,15 @@ async function proxy(req, res, url) {
       finishFail(res, lastFail, { id, attempts, attemptLog, startedAt, summary, sessionId, clientSession, dumpReq, isAnth });
       return;
     }
+    // Another in-flight response can set a server deadline during preflight or backoff.
+    if (rejectCoolingKey(attempts)) return;
     attempts = attemptNo;
     const cooldownToken = modelAttemptToken(modelName);
 
     // 重试前换会话（切号）
     if (attempts > 1 && rotated) {
       sessionId = sessions.candidate();
-      if (json) {
+      if (json && !isGemini) {
         const changed = isAnth
           ? T.rotateAnthropicSession(json, sessionId)
           : cfg.retry.rotatePromptCacheKey && !!T.rotateSessionInBody(json, sessionId);
@@ -1012,14 +1025,20 @@ async function proxy(req, res, url) {
 
     // 本轮用哪把 key：429 之后 cursor 已经挪走，这里自然换到下一把
     const keyEntry = keys.pick(mkey(modelName), protectedKey?.id);
+    if (keyEntry && lastAttemptKeyId && keyEntry.id !== lastAttemptKeyId) stats.keySwitches++;
+    lastAttemptKeyId = keyEntry?.id || null;
 
     const overrides = {};
+    if (geminiBridge) overrides.accept = 'application/json';
     if (keyEntry) {
-      // 两种协议都带 authorization；Anthropic 再额外补 x-api-key（有的中转只认这个）
+      // 统一注入本轮选中的 Bearer Key；各协议的额外认证头也必须使用同一把凭据。
       overrides['authorization'] = `Bearer ${keyEntry.key}`;
+      if (isGemini || req.headers['x-goog-api-key']) overrides['x-goog-api-key'] = keyEntry.key;
       if (isAnth) overrides['x-api-key'] = keyEntry.key;
-      else if (keyPools.isolated) overrides['x-api-key'] = null;
+      else if (keyPools.isolated || keyProtocol === 'antigravity') overrides['x-api-key'] = null;
     }
+    // 会话头的合成/轮换只用于原有客户端路由；Antigravity 和 Gemini 原生请求不额外补
+    // Codex 的 session_id / conversation_id，其客户端原有请求头仍由 buildHeaders 透传。
     if (isAnth) {
       if (!req.headers['anthropic-version']) overrides['anthropic-version'] = '2023-06-01';
       const beta = mergeBeta(req.headers['anthropic-beta'], cfg.upstream.anthropicBeta);
@@ -1028,7 +1047,7 @@ async function proxy(req, res, url) {
       overrides['session_id'] = null;
       overrides['conversation_id'] = null;
       overrides['x-codex-turn-state'] = null;
-    } else {
+    } else if (!isGemini && client !== 'antigravity') {
       if (sessionId) overrides['session_id'] = sessionId;
       if (clientConversationId && sessionId) overrides['conversation_id'] = sessionId;
       if (!preserveRoute && attempts > 1 && rotateReason && cfg.retry.dropTurnStateOnRotate) {
@@ -1044,13 +1063,24 @@ async function proxy(req, res, url) {
       overrides
     );
     const sentAt = Date.now();
+    if (geminiBridge && !geminiStreams.has(res)) {
+      const bridge = new G.GeminiSSEBridge(res, cfg.gemini.heartbeatMs);
+      geminiStreams.set(res, bridge);
+      if (!bridge.start()) {
+        stats.clientClosed++;
+        return;
+      }
+      log.info(id, 'Gemini 非流式上游兼容：已建立 SSE，等待完整生成结果', {
+        upstreamPath: target.pathname, heartbeatMs: cfg.gemini.heartbeatMs, timeoutMs: cfg.gemini.timeoutMs,
+      });
+    }
     stats.attempts++;
     // Once a request has failed, later attempts must fit the remaining retry
     // budget. The first attempt retains the model's normal prefill timeout.
     const remainingMs = Math.max(1, attempts > 1 ? retryBudget.remaining(sentAt) : deadlineAt - sentAt);
 
     const out = await attempt({
-      cfg,
+      cfg: geminiBridge ? { ...cfg, timeout: { ...cfg.timeout, collectMs: cfg.gemini.timeoutMs } } : cfg,
       target,
       method: req.method,
       headers,
@@ -1059,11 +1089,25 @@ async function proxy(req, res, url) {
       sentAt,
       log,
       clientRes: res,
-      firstEventMs: Math.min(remainingMs, isAnth ? cfg.timeout.anthropicFirstEventMs : cfg.timeout.firstEventMs),
-      headersMs: Math.min(remainingMs, isAnth ? cfg.timeout.anthropicHeadersMs : cfg.timeout.headersMs),
+      firstEventMs: Math.min(remainingMs, geminiBridge ? cfg.gemini.timeoutMs : isAnth ? cfg.timeout.anthropicFirstEventMs : cfg.timeout.firstEventMs),
+      headersMs: Math.min(remainingMs, geminiBridge ? cfg.gemini.timeoutMs : isAnth ? cfg.timeout.anthropicHeadersMs : cfg.timeout.headersMs),
       deadlineAt,
     });
     out.rateLimitInfo = rateLimitInfo(out.headers);
+
+    if (geminiBridge && out.action === 'ready') {
+      out.upstreamRes.destroy();
+      out.action = 'fail';
+      out.kind = 'stream-error';
+      out.errorOrigin = 'upstream';
+      out.errorText = 'Gemini generateContent 返回了流式正文，未收到完整原生 JSON 响应';
+    }
+    if (geminiBridge && out.action === 'response' && !out.hasError && !G.completeResponse(out.json)) {
+      out.action = 'fail';
+      out.kind = 'stream-error';
+      out.errorOrigin = 'upstream';
+      out.errorText = 'Gemini generateContent 响应无法解析为原生 JSON 对象';
+    }
 
     // ---- 非流式请求：上游是流，先收完再拼回 JSON（此时还没给客户端写任何字节，失败仍可重试）
     if (out.action === 'ready' && streamify) {
@@ -1104,11 +1148,23 @@ async function proxy(req, res, url) {
       out.modelKey = mkey(modelName);
       out.keyProtocol = keyProtocol;
       out.keyId = keyEntry ? keyEntry.id : callerKeyId;
+      out.keyLabel = keyEntry?.label;
       out.preserveRoute = preserveRoute;
       const failure = classifyFailure(out);
       out.errorStatus = failure.status;
+      out.statusOrigin = failure.statusOrigin;
+      out.channelAggregate = failure.channelAggregate;
       out.upstreamError = failure.error;
       out.semanticErrorText = failure.text;
+      // 有些上游用 HTTP 503 携带 model_not_found；按语义区分模型/渠道路由错误与暂时过载。
+      out.modelNotFound = /^(model_not_found|unsupported_model|not_found_error)$/.test(String(failure.error?.code || failure.error?.type || ''));
+      if (out.modelNotFound) {
+        out.routingHint = '上游报告了模型/渠道错误；可用范围、权限和所需请求头需由上游确认。';
+        log.warn(id, '本次上游返回模型/渠道错误', {
+          model: modelName, keyPool: keyProtocol, key: keyEntry?.label,
+          client: client || 'unknown', upstreamPath: target.pathname, hint: out.routingHint,
+        });
+      }
       out.rateLimited = failure.rateLimited;
       out.tokenRateLimited = failure.tokenRateLimited;
       out.quotaRegion = failure.region;
@@ -1180,7 +1236,21 @@ async function proxy(req, res, url) {
         log.warn(id, '本次请求由备用模型完成', { requested: modelName0, actual: modelName, attempts });
       }
       attemptLog.push({ n: attempts, status: out.status, ok: true });
-      if (req.method === 'GET' && /\/models\/?$/.test(url.pathname)) modelContexts.ingest(out.json);
+      if (geminiBridge) {
+        finishGemini(res, out, { ...responseContext, dumpReq });
+        return;
+      }
+      if (req.method === 'GET' && /\/models\/?$/.test(url.pathname)) {
+        modelContexts.ingest(out.json);
+        if (isGemini) {
+          const normalized = R.normalizeGeminiModelList(out.json);
+          if (normalized !== out.json) {
+            out.json = normalized;
+            out.body = Buffer.from(JSON.stringify(normalized));
+            log.info(id, 'Gemini 模型列表补全 models/ 资源名前缀', { models: normalized.models.length });
+          }
+        }
+      }
       finishJson(res, out, { ...responseContext, dumpReq });
       return;
     }
@@ -1224,7 +1294,7 @@ async function proxy(req, res, url) {
       breakerRecordFail();
     }
 
-    // 渠道失败：立刻把这个会话拉黑（包括最后一次尝试，之前漏掉了）
+    // Categorize the actual failure without deriving session validity from it.
     const channelFail = isChannelFailure(out);
     const rateLimited = isRateLimit(out) || channelFail;
     const noChannel = isNoChannel(out);
@@ -1232,9 +1302,7 @@ async function proxy(req, res, url) {
     if (channelFail) {
       channelFails++;
     }
-    if (rateLimited && !preserveRoute && !keepUnavailableRoute && cfg.retry.rotateSession) {
-      sessions.markCooling(sessionId);
-    }
+    // An upstream quota/channel failure does not declare a session cooldown.
     if (keepUnavailableRoute) {
       log.warn(id, 'Claude 上游暂不可用，保留当前会话和 key', {
         status: out.errorStatus, session: short(sessionId),
@@ -1243,11 +1311,9 @@ async function proxy(req, res, url) {
     }
     if (isRateLimit(out) && !noChannel) rateLimitFails++;
 
-    // Record the final failed key as well: otherwise Codex's next retry sends
-    // the same large body straight back to the exhausted deployment.
+    // Honor a server-specified wait even on the final upstream attempt.
     if (rateLimited && keyEntry && !noChannel) {
-      keys.penalize(keyEntry, channelFail ? 'channel' : 'rate-limit', mkey(modelName));
-      if (out.retryAfterMs > 0) keys.applyRetryAfter(keyEntry, mkey(modelName), out.retryAfterMs);
+      keys.penalize(keyEntry, channelFail ? 'channel' : 'rate-limit', mkey(modelName), out.retryAfterMs);
     }
 
     const encrypted400 =
@@ -1315,7 +1381,7 @@ async function proxy(req, res, url) {
       });
       const alt = fallbackCandidates(modelName)[0];
       if (alt && !timeExhausted && retryBudget.remaining() >= minimumRetryMsFor(alt)) {
-        log.warn(id, '主模型无可用渠道，降级到备用模型', {
+        log.warn(id, '本次渠道尝试失败，按配置尝试备用模型', {
           from: modelName,
           to: alt,
           tries: channelFails,
@@ -1361,7 +1427,7 @@ async function proxy(req, res, url) {
       channelFail && !keepUnavailableRoute && !preserveRoute && out.retryAfterMs == null
         ? Math.min(backoffMs(attempts), cfg.retry.channelDelayMs || 400)
         : backoffMs(attempts, out.retryAfterMs),
-      preserveRoute && rateLimited ? keys.coolingFor(keyEntry, mkey(modelName)) : 0);
+      keyCoolingLeft());
     if (Date.now() + delay + minimumRetryMsFor(modelName) >= deadlineAt) {
       log.warn(id, '请求剩余时间不足以完成等待和重试，返回本次失败', {
         ...retryBudget.fields(), ...failureFields(out), waitMs: delay, minimumMs: minimumRetryMsFor(modelName), attempts,
@@ -1399,18 +1465,18 @@ async function proxy(req, res, url) {
     }
 
     // 决定重试方式
-    // 「模型整体没容量」：换多少把 key 都是同一句 Service Unavailable，别浪费冷却额度
+    // Record this failure without extrapolating account or model availability.
     // 记录真实失败仅用于诊断，不作为后续请求的预检拦截依据。
     if (noChannel) probeCache.set(modelName, { ok: false, status: out.status || 0, at: Date.now() });
     if (rateLimited) {
-      stats.retry429++;
+      if (out.errorStatus === 429 && isRateLimit(out)) stats.retry429++;
       const label = keepUnavailableRoute ? 'Claude 上游暂不可用，保持路由重试' : preserveRoute
         ? '加密或引用历史绑定上游，保持原 key 和会话等待恢复'
         : noChannel
-        ? '模型无可用渠道（换 key 无解，只换会话）'
+        ? '本次上游渠道请求失败，按网关配置重试'
         : channelFail && !isRateLimit(out)
-          ? '渠道不可用（按限流处理），冷却并切号'
-          : '限流命中，冷却并切号';
+          ? '本次渠道请求失败，准备重试'
+          : '上游限流，准备重试';
       log.warn(id, label, {
         session: short(sessionId),
         key: keyEntry ? keyEntry.label : undefined,
@@ -1418,40 +1484,38 @@ async function proxy(req, res, url) {
       });
     }
 
-    // 换 key：真·限流时才冷却 key；模型没容量时只挪 cursor（下一轮自然换一把试），
-    // 因为把 key 冷却掉会连带锁死这个 key 上其它模型的正常请求。
+    // 可轮换时优先试池内下一把可用 key。
     if (!preserveRoute && !keepUnavailableRoute && rateLimited && keyEntry) {
       const modelKey = mkey(modelName);
       if (noChannel) {
-        stats.keySwitches++;
         const next = keys.rotateAway(keyEntry);
-        log.warn(id, '不冷却 key，只换一把试试（模型级故障）', {
+        log.warn(id, next ? '按配置选择下一把 Key，恢复效果尚未确认' : '保留当前 Key 重试，未设置推断性冷却', {
           from: keyEntry.label,
           to: next ? next.label : '(无其它 key)',
           model: modelName,
           status: out.status,
         });
       } else {
+        const cooldownMs = keys.coolingFor(keyEntry, modelKey);
         const next = keys.peekNext(keyEntry, modelKey);
         if (next) {
-          stats.keySwitches++;
-          log.warn(id, '已切换 API Key', {
+          log.warn(id, '准备使用下一把 API Key 候选', {
             from: keyEntry.label,
             to: next.label,
             model: modelName,
-            cooldown: `${Math.round(keys.coolingFor(keyEntry, modelKey) / 1000)}s`,
+            cooldown: cooldownMs > 0 ? `${Math.ceil(cooldownMs / 1000)}s` : undefined,
           });
-        } else if (keys.size > 1) {
+        } else if (cooldownMs > 0 && keys.size > 1) {
           log.warn(id, '所有 API Key 在该模型上都在冷却', {
             keys: keys.labels().join(','),
             model: modelName,
             wait: `${Math.ceil(keys.coolingLeft(modelKey) / 1000)}s`,
           });
-        } else {
-          log.warn(id, 'API Key 进入冷却', {
+        } else if (cooldownMs > 0) {
+          log.warn(id, '按上游等待时间冷却 API Key', {
             key: keyEntry.label,
             model: modelName,
-            cooldown: `${Math.round(keys.coolingFor(keyEntry, modelKey) / 1000)}s`,
+            cooldown: `${Math.ceil(cooldownMs / 1000)}s`,
           });
         }
       }
@@ -1462,7 +1526,7 @@ async function proxy(req, res, url) {
     // Claude 大上下文换号 = 缓存全失效、重新 prefill，只会更慢，所以僵尸不换号。
     const rotateUseful = rateLimited || (out.kind === 'stream-timeout' && !isAnth);
     rotated =
-      !preserveRoute && !keepUnavailableRoute && cfg.retry.rotateSession && (rotateUseful || (out.kind === 'network' && cfg.retry.rotateOnNetworkError));
+      sessionTransport && !preserveRoute && !keepUnavailableRoute && cfg.retry.rotateSession && (rotateUseful || (out.kind === 'network' && cfg.retry.rotateOnNetworkError));
     rotateReason = channelFail ? 'channel' : out.kind === 'stream-timeout' ? 'zombie' : out.kind;
 
     // 换路由时可短等；保持原路由则指数退避，有 Retry-After 时遵守上游等待时间。
@@ -1499,7 +1563,17 @@ function failureFields(out) {
     upstreamHttpStatus: out.upstreamHttpStatus ?? null,
     upstreamHttpReceived: out.upstreamHttpStatus != null,
     gatewayStatus: out.errorStatus || (out.status >= 400 ? out.status : out.kind === 'stream-timeout' ? 504 : 502),
+    statusOrigin: out.statusOrigin || (out.status >= 400 ? 'upstream-http' : 'gateway-protocol-adaptation'),
+    attemptLimitOrigin: 'gateway-config',
     transportCode: out.code,
+    keyPool: out.keyProtocol,
+    key: out.keyLabel,
+    upstreamErrorCode: out.upstreamError?.code,
+    routingHint: out.routingHint,
+    upstreamBodyBytes: out.upstreamBodyBytes,
+    upstreamContentType: out.upstreamContentType,
+    upstreamContentEncoding: out.upstreamContentEncoding,
+    emptyStream: out.emptyStream,
   };
 }
 
@@ -1811,6 +1885,29 @@ function pipeStream(res, out, ctx) {
   else if (!res.writableNeedDrain) up.resume();
 }
 
+function finishGemini(res, out, ctx) {
+  requestBudgets.success(requestPolicies.get(res)?.entry);
+  const bridge = geminiStreams.get(res);
+  const json = JSON.parse(publicBytes(out.body).toString('utf8'));
+  const monitor = new SSEMonitor();
+  monitor.feed(Buffer.from(`data: ${JSON.stringify(json)}\n\n`));
+  const ttftMs = Date.now() - out.sentAt;
+  const usage = monitor.summary();
+  const usageFields = observeUsage(ctx, usage, ttftMs);
+  log.info(ctx.id, '← Gemini 上游 JSON 已转为原生 SSE', {
+    ...out.transport, attempt: ctx.attempts, upstreamPath: 'generateContent',
+    heartbeatCount: bridge.heartbeats, bytes: out.body.length,
+    dur: `${((Date.now() - ctx.startedAt) / 1000).toFixed(1)}s`,
+    ...usageFields, finishReason: json.candidates?.[0]?.finishReason || json.promptFeedback?.blockReason,
+  });
+  record({ id: ctx.id, at: new Date().toISOString(), path: ctx.summary.path,
+    model: ctx.summary.model, stream: true, geminiMode: 'generate-content',
+    attempts: ctx.attempts, attemptLog: ctx.attemptLog, status: out.status,
+    durationMs: Date.now() - ctx.startedAt, upstreamHeadersMs: out.upstreamHeadersMs,
+    usage, ...usageFields, session: ctx.sessionId });
+  bridge.finish(json);
+}
+
 function finishJson(res, out, ctx) {
   requestBudgets.success(requestPolicies.get(res)?.entry);
   const raw = out.body || Buffer.alloc(0);
@@ -1916,6 +2013,7 @@ function finishFail(res, out, ctx) {
   const headers = respHeaders(out.headers);
   headers['x-gateway-attempts'] = String(ctx.attempts);
   headers['x-gateway-error-origin'] = out.errorOrigin || (out.kind === 'network' ? 'transport' : 'upstream');
+  headers['x-gateway-status-origin'] = out.statusOrigin || (out.status >= 400 ? 'upstream-http' : 'gateway-protocol-adaptation');
   if (noRetry) headers['x-should-retry'] = 'false';
   const wait = recovery.retryAvailableAt ? recovery : pause;
   if (wait) {
@@ -1927,7 +2025,12 @@ function finishFail(res, out, ctx) {
     const waitMs = Math.max(out.retryAfterMs || 0, modelCoolingLeft(out.modelKey), status === 429
       ? out.preserveRoute ? keys.coolingFor(keys.byId(out.keyId), out.modelKey) : keys.coolingLeft(out.modelKey)
       : 0);
-    if (waitMs > 0) headers['retry-after'] = String(Math.ceil(waitMs / 1000));
+    if (headers['retry-after'] !== undefined) {
+      headers['x-gateway-retry-after-origin'] = 'upstream-response';
+    } else if (waitMs > 0) {
+      headers['retry-after'] = String(Math.ceil(waitMs / 1000));
+      headers['x-gateway-retry-after-origin'] = waitMs === out.retryAfterMs ? 'upstream-response' : 'gateway-policy';
+    }
   }
 
   let upstreamAnthError = null;
@@ -1957,16 +2060,23 @@ function finishFail(res, out, ctx) {
     ...failureFields(out), ...history, ...pause, ...recovery,
     errorOrigin: headers['x-gateway-error-origin'], timeoutPhase: out.timeoutPhase,
     insufficientAttemptBudget: out.insufficientAttemptBudget || undefined,
-    retryable: noRetry ? false : undefined };
+    retryable: noRetry ? false : undefined, protectionOrigin: 'gateway-config',
+    previousContextTokens: out.previousContextTokens,
+    previousCachedInputTokens: out.previousCachedInputTokens };
 
-  if (out.upstreamError && (status === 429 || out.status < 400) && !ctx.isAnth) {
+  const originalEnvelope = T.parseJSON(Buffer.from(out.errorText || ''));
+  if (out.kind === 'status' && originalEnvelope && typeof originalEnvelope === 'object' && !Array.isArray(originalEnvelope)) {
+    // An actual HTTP error must retain its complete upstream envelope. Do not
+    // drop status/details or add defaults such as param:null or overloaded_error.
+    body = Buffer.from(out.errorText);
+    if (noRetry || pause || history.upstreamFailureCount || out.failureFromPreviousRequest) {
+      const field = Object.hasOwn(originalEnvelope, 'gateway') ? 'gatewayDiagnostics' : 'gateway';
+      body = Buffer.from(JSON.stringify({ ...originalEnvelope, [field]: gatewayDetails }));
+    }
+    headers['content-type'] = out.headers?.['content-type'] || 'application/json';
+  } else if (out.upstreamError && !ctx.isAnth) {
     const err = out.upstreamError;
-    body = Buffer.from(JSON.stringify({ error: {
-      message: err.message || summarizeErrorText(out.errorText),
-      type: err.type || (status === 429 ? 'rate_limit_error' : 'gateway_error'),
-      code: err.code || (status === 429 ? 'rate_limit_exceeded' : out.kind),
-      param: err.param || null,
-    } }));
+    body = Buffer.from(JSON.stringify(out.json || { error: err }));
     headers['content-type'] = 'application/json';
   } else if (out.errorText && out.kind === 'status' && (!anthNoChannel || pause) && (!ctx.isAnth || upstreamAnthError)) {
     if (ctx.isAnth && (noRetry || out.failureFromPreviousRequest || history.upstreamFailureCount > 1)) {
@@ -2011,6 +2121,7 @@ function finishFail(res, out, ctx) {
               code: out.kind,
               attempts: ctx.attempts,
               upstream: publicBase(cfg.upstream.baseUrl),
+              gateway: gatewayDetails,
             },
           })
         );
@@ -2046,11 +2157,23 @@ function finishFail(res, out, ctx) {
     status,
     failed: true,
     error: summarizeErrorText(out.errorText),
+    upstreamHttpStatus: out.upstreamHttpStatus ?? null,
+    upstreamError: out.upstreamError || undefined,
+    statusOrigin: headers['x-gateway-status-origin'],
     ...history,
     session: ctx.sessionId,
   });
 
   if (res.headersSent) {
+    const bridge = geminiStreams.get(res);
+    if (bridge) {
+      bridge.fail(status, body.toString('utf8'), { errorOrigin: out.errorOrigin,
+        upstreamHttpStatus: out.upstreamHttpStatus, upstreamErrorCode: out.upstreamError?.code,
+        statusOrigin: out.statusOrigin, retryAfterMs: out.retryAfterMs,
+        upstreamRetryHeaders: Object.fromEntries(Object.entries(out.headers || {}).filter(([name]) =>
+          /^(retry-after(?:-ms)?|x-ms-retry-after-ms|x-ratelimit-.+|x-oneapi-request-id|x-request-id)$/i.test(name))) });
+      return;
+    }
     res.end();
     return;
   }
@@ -2069,6 +2192,12 @@ function anthropicErrorType(status) {
 
 function sendSynthetic(res, status, message, extra, isAnth) {
   if (res.headersSent) {
+    const bridge = geminiStreams.get(res);
+    if (bridge) {
+      bridge.fail(status, publicText(JSON.stringify({ error: { message: `[any-gateway] ${message}`, ...extra } })),
+        { errorOrigin: 'gateway', upstreamHttpStatus: null });
+      return;
+    }
     res.end();
     return;
   }
@@ -2153,6 +2282,11 @@ function admin(req, res, url) {
       sessions: sessions.snapshot(),
       keys: keyPools.snapshot(),
       keyRouting: cfg.upstream.keyRouting,
+      clientKeyRouting: cfg.upstream.clientKeyRouting,
+      antigravityKeyConfigured: !!cfg.upstream.antigravityApiKey,
+      gemini: cfg.gemini,
+      upstreamMetadataPolicy: 'reported-only',
+      localProtectionOrigin: 'gateway-config',
       breaker: { open: breakerOpen(), until: breaker.openUntil || null },
       proxy: cfg.upstream.resolvedProxy || 'direct',
       streamIdleTimeoutMs: cfg.timeout.idleMs,
@@ -2180,7 +2314,10 @@ function admin(req, res, url) {
       sessions: sessions.snapshot(),
       keys: keyPools.snapshot(),
       keyRouting: cfg.upstream.keyRouting,
+      clientKeyRouting: cfg.upstream.clientKeyRouting,
+      antigravityKeyConfigured: !!cfg.upstream.antigravityApiKey,
       config: {
+        gemini: cfg.gemini,
         upstream: publicBase(cfg.upstream.baseUrl),
         maxAttempts: cfg.retry.maxAttempts,
         rateLimitMaxAttempts: cfg.retry.rateLimitMaxAttempts,
@@ -2387,7 +2524,9 @@ const server = http.createServer((req, res) => {
       res.writeHead(500, { 'content-type': 'application/json', 'content-length': String(body.length) });
       res.end(body);
     } else if (!res.writableEnded) {
-      res.end();
+      const bridge = geminiStreams.get(res);
+      if (bridge) bridge.fail(500, publicText(err.message), { errorOrigin: 'gateway', upstreamHttpStatus: null });
+      else res.end();
     }
   });
 });
@@ -2456,6 +2595,8 @@ if (cfg._meta.args.check) {
         apiKey: cfg.upstream.apiKey ? '已配置' : '未配置（透传客户端 Authorization）',
         keyPool: keys.size ? `${keys.size} 把 (${keys.labels().join(', ')})` : '(空)',
         keyRouting: cfg.upstream.keyRouting,
+        clientKeyRouting: cfg.upstream.clientKeyRouting,
+        antigravityApiKey: cfg.upstream.antigravityApiKey ? keyPools.forProtocol('antigravity').labels()[0] : '(未填写)',
         proxy: cfg.upstream.resolvedProxy || '直连',
         streamIdleTimeoutMs: cfg.timeout.idleMs,
         modelCooldownMs: modelCooldown.baseMs,
@@ -2485,6 +2626,7 @@ server.listen(cfg.listen.port, cfg.listen.host, () => {
     attempts: cfg.retry.maxAttempts,
     rateLimitAttempts: cfg.retry.rateLimitMaxAttempts,
     retryBudget: `${cfg.retry.maxElapsedMs}ms`,
+    localProtectionOrigin: 'gateway-config',
     networkRecovery: `${cfg.retry.networkRecoveryMs}ms`,
     preserveEncryptedHistory: cfg.retry.preserveEncryptedHistory,
     firstEvent: `${cfg.timeout.firstEventMs}ms`,
@@ -2492,21 +2634,10 @@ server.listen(cfg.listen.port, cfg.listen.host, () => {
     streamIdleTimeout: cfg.timeout.idleMs > 0 ? `${cfg.timeout.idleMs}ms` : 'disabled',
     keys: keys.size > 1 ? `${keys.size} 把 (${keys.labels().join(', ')})` : keys.labels()[0] || '透传客户端',
     keyRouting: cfg.upstream.keyRouting,
+    clientKeyRouting: cfg.upstream.clientKeyRouting,
+    antigravityApiKey: cfg.upstream.antigravityApiKey ? keyPools.forProtocol('antigravity').labels()[0] : '未填写',
     proxy: cfg.upstream.resolvedProxy || '直连',
   });
-  // 配置里塞了跨协议的备用模型：静默忽略会让人以为"降级生效了"，明确说一声
-  const crossAnth = (cfg.model.anthropicFallback || []).filter((m) => /^gpt/i.test(String(m || '')));
-  const crossOpen = (cfg.model.fallback || []).filter((m) => /^claude/i.test(String(m || '')));
-  if (crossAnth.length) {
-    log.warn('-', 'anthropicFallback 里的 gpt 模型会被忽略（Claude 路径不会降级成 gpt）', {
-      ignored: crossAnth.join(','),
-    });
-  }
-  if (crossOpen.length) {
-    log.warn('-', 'model.fallback 里的 claude 模型会被忽略（OpenAI 路径不会降级成 claude）', {
-      ignored: crossOpen.join(','),
-    });
-  }
   process.stdout.write(
     `\n  Codex / ChatGPT 客户端 base_url 请填:  http://${addr}/v1\n` +
       `  Claude Code / Claude CLI 环境变量:\n` +
@@ -2515,13 +2646,19 @@ server.listen(cfg.listen.port, cfg.listen.host, () => {
       `    ANTHROPIC_MODEL      = ${T.forcedModel(cfg, true) || cfg.model.anthropicDefault}\n` +
       `  API Key: ${
         keyPools.isolated
-          ? `按协议隔离：Claude ${cfg.upstream.keyRouting.anthropic.join(',') || '(未分配)'} 号，Codex ${cfg.upstream.keyRouting.openai.join(',') || '(未分配)'} 号；不跨池借用`
+          ? `按路由隔离：Claude ${cfg.upstream.keyRouting.anthropic.join(',') || '(未分配)'} 号，OpenAI ${cfg.upstream.keyRouting.openai.join(',') || '(未分配)'} 号` +
+            (cfg.upstream.keyRouting.antigravity ? `，Antigravity ${cfg.upstream.keyRouting.antigravity.join(',') || '(未分配)'} 号` : '') + '；不跨池借用'
           : keys.size > 1
           ? `${keys.size} 把轮换 (${keys.labels().join(', ')})，纯文本 429 可换 key，加密历史保持原绑定`
           : cfg.upstream.apiKey
             ? `由网关注入 (${keys.labels()[0]})`
             : '使用客户端自带的'
       }\n` +
+      (cfg.upstream.antigravityApiKey
+        ? `  Antigravity API Key: 独立配置 (${keyPools.forProtocol('antigravity').labels().join(', ')})\n`
+        : cfg.upstream.clientKeyRouting?.antigravity
+        ? `  Antigravity API Key: 复用 ${cfg.upstream.clientKeyRouting.antigravity} 池 (${keyPools.forProtocol(cfg.upstream.clientKeyRouting.antigravity).labels().join(', ') || '未分配'})\n`
+        : '') +
       `  健康检查: http://${addr}/__gateway/health\n\n`
   );
   if (cfg.startup.check) {

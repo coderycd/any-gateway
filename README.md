@@ -333,11 +333,10 @@ INFO 首字到达，开始推流 ttft=86.02s attempt=1/6 realModel=claude-fable-
 ### 3. 429 / 502 / 渠道失败 自动切号
 
 - 重试状态码默认 `[408,409,429,500,502,503,504,520,522,524]`
-- **Any 的限流不止 429**：渠道被打爆时会返回 `500 + code: get_channel_failed`（文案「当前模型 xxx 负载已经达到上限」），
-  这类失败同样按限流处理——冷却当前会话并切号
-- 每次重试生成新 UUID 作为 `session_id`（同时改写 `prompt_cache_key`，并清掉旧的 `x-codex-turn-state`）
-- 被限流的会话 ID 进冷却池（默认 180s），冷却期内不会再被选中
-- 冷却/切号是**按对话粘性**的：切到新号后，这个对话后续请求继续用新号，不会每个请求都换（否则全程 0 缓存）
+- `get_channel_failed` 只证明本次上游渠道尝试失败，可能包含权限、凭据、过载或限流等多种原文；不会据关键词把上游 HTTP 500 改成 429，也不推断整个模型或账号不可用。
+- 只在确实会改写上游会话字段且配置允许时生成新的会话候选；不把本地跟踪 ID 的变化当成上游会话或账号切换。Antigravity 原生 Gemini 请求保持客户端原有字段。
+- 不因限流或渠道失败推断会话失效、添加会话冷却。Key 等待只依据上游实际提供的等待指令。
+- 会话候选被上游接受后才保存绑定；生成候选不代表实际切换了账号。
 - 尊重 `Retry-After`，其余情况指数退避 + 抖动
 
 **限制本次请求的重试次数**：连续收到渠道不可用错误达到 `retry.channelMaxAttempts`（默认 3）后，
@@ -393,33 +392,29 @@ WARN 本次请求由备用模型完成 requested=gpt-6-astra actual=gpt-6.1-sol 
 
 > 注意：切号那次请求一定是 0 缓存，这是换号的代价。
 
-### 3c. 多 API Key 轮换（区分"模型没容量"和"这把 key 没容量"）
+### 3c. 多 API Key 轮换（上游证据与本地策略分开）
 
-中转的 429 / 503 有两种成因，本地看不出来：**模型整体没容量**，还是**这个 key 所在分组没容量**。
-前者换 key 也没用，后者换 key 立刻就能通。所以两种都要试：
+429 / 503 可能来自不同层级的上游服务。仅凭状态码或汇总错误，无法确认模型容量、账号配额或换 Key 是否能恢复。网关只按配置在当前池中挑选重试候选，并记录每次实际使用的 Key 和真实结果：
 
 ```json
 "upstream": {
   "apiKey": "sk-第一把",
-  "apiKeys": ["sk-第一把", "sk-第二把"],
-  "keyCooldownMs": 60000,
-  "keyMaxCooldownMs": 600000
+  "apiKeys": ["sk-第一把", "sk-第二把"]
 }
 ```
 
-重试顺序变成：**换会话 ID → 换 key → 换模型（降级链）→ 放弃**。
+会话候选、Key 轮换和模型降级都由本地配置控制，不代表上游已经声明了相应能力或故障范围；未配置降级链时不会自动替换模型。显式配置的模型 ID 不会因 gpt/claude 前缀被拒绝；尝试始终使用原请求的协议和路径，接口支持由真实上游结果确认。
 
 ```
-WARN 限流命中，冷却并切号 session=ad1efe40… key=sk-YvJw…fEwd
+WARN 上游限流，准备重试 session=ad1efe40… key=sk-YvJw…fEwd
 WARN 已切换 API Key from=sk-YvJw…fEwd to=sk-djK9…FOdt cooldown=60s
 INFO ← 流结束 completed ... session=…
 ```
 
-- 被限流的 key 进冷却（首次 `keyCooldownMs`，反复被限流按 2 倍递增，上限 `keyMaxCooldownMs`）
+- 上游给出有效的等待时间时，网关按该时长冷却这把 key。上游只说 `please retry later` 时，下一次客户端请求可以继续转发。旧配置中的 `upstream.keyCooldownMs` 和 `upstream.keyMaxCooldownMs` 已停用。
 - **冷却按「key + 模型」记，不是按 key 全局记**（见 3d）
-- 上游给了 `Retry-After` 就按它的时间冷却，不会提前撞回去
 - 所有 key 都在冷却时，请求**毫秒级**返回 429 并说明还要等几秒，不白试
-- 单 key 时行为跟以前完全一样（池里只有一把，切不动）
+- 只有一把 key 时，内部重试仍受 `retry.rateLimitMaxAttempts` 和本次请求的等待预算限制。
 - `/__gateway/stats` 的 `keys` 字段能看到每把 key 的冷却、失败次数、成功次数；`keySwitches` 是换 key 次数
 
 也可以用环境变量或命令行：
@@ -446,15 +441,66 @@ node gateway.js --keys sk-aaa,sk-bbb
 - 已有 Codex 加密历史优先沿用原 key。原 key 已移出 Codex 池时，网关用当前池中的一把 key 携带原会话和密文请求上游。上游接受后才更新绑定。若返回 `invalid_encrypted_content`，可恢复原 key 分配后重试。
 - 环境变量、`--key` 和 `--keys` 会影响最终 key 顺序；改动后用 `--check` 核对序号。
 
+### Antigravity 客户端
+
+客户端使用 OpenAI 兼容接口时，base URL 填 `http://127.0.0.1:8787/v1`；使用 Gemini 原生接口时填 `http://127.0.0.1:8787`，客户端发来的 `/v1beta/models` 会转发到上游 `/v1beta/models`，不会拼成 `/v1/v1beta/models`。上游仍需支持相应接口。Chat Completions 和 Gemini 原生 SSE 均能在正文或工具分片到达时开始转发。
+
+网关保留客户端的 `User-Agent`、`x-goog-api-client` 等请求头；识别为 Antigravity 的请求不会额外注入 Codex 的 `session_id` / `conversation_id`。上游说“仅支持 Antigravity”并不能确定它要求哪个参数；需确认该渠道的模型 ID、Key 分组、API 地址及明确规定的请求头。`model_not_found` / `No available channel for model ... under group default` 表示当前 Key 的分组未能分配该模型渠道，网关不会因此把会话拉入冷却。
+
+推荐直接在 `upstream` 中填写 Antigravity 专用 Key：
+
+```json
+"antigravityApiKey": "sk-在这里填写 Antigravity 的 Key"
+```
+
+该 Key 不加入 `apiKeys`，不占用序号，非空时优先于旧的 `clientKeyRouting` 和 `keyRouting.antigravity` 分配。可以用环境变量 `ANY_GATEWAY_ANTIGRAVITY_API_KEY` 覆盖。启动日志和 `--check` 只显示脱敏标签，健康检查的 `antigravityKeyConfigured` 标明是否已填写。希望未填写时明确拒绝 Antigravity 请求，可将 `keyRouting.antigravity` 设为 `[]` 并移除旧的客户端复用规则；填写专用 Key 后会自动启用独立池。
+
+已有多 Key 列表时，也可按序号分配独立客户端池（以下示例需要三把不同的 Key）：
+
+```json
+"keyRouting": { "anthropic": [1], "openai": [2], "antigravity": [3] }
+```
+
+`User-Agent` 包含 `Antigravity` 时使用该池；客户端没有这一标识时，可配置本地请求头 `x-gateway-client: antigravity`。该头仅供网关选择 Key，上游不会收到它；它也不能代替上游对真实客户端的要求。Antigravity 池可用于 OpenAI、Anthropic 或 Gemini 原生请求，请求协议仍由路径决定。序号不能与其他池重复；空池拒绝转发，重试不跨池借用。未配置 `antigravity` 数组时，沿用原来的协议分配，OpenAI 兼容请求仍走 `openai` 池。
+
+如果 Antigravity 使用的 Key 已在现有池中，可显式复用该池。例如 Claude 使用第 1 把、Codex 使用第 2 把，而 Antigravity 也需使用第 1 把时，在 `upstream` 中配置：
+
+```json
+"keyRouting": { "anthropic": [1], "openai": [2] },
+"clientKeyRouting": { "antigravity": "anthropic" }
+```
+
+未填写专用 Key 时，`clientKeyRouting` 优先于默认的客户端/协议分配，目标只能是已有的 `anthropic` 或 `openai` 池，且必须同时配置 `keyRouting`。这是显式选择凭据池，原生 Gemini 请求仍按 `/v1beta/models/...` 转发。复用同一池实例会共享冷却和轮换状态，不需要把同一把 Key 重复分配到多个池；目标为空时仍拒绝转发。请求日志的 `keyCandidates` 显示脱敏后的候选 Key，`keyRoutingSource=clientKeyRouting` 表示使用了该显式配置。配置更新后需重启网关。
+
+Gemini 原生请求保留 `contents` / `generationConfig`，不注入 OpenAI 的 `model`、`stream` 或兜底模型。配置了网关 Key 时，原生请求的 `x-goog-api-key` 使用本次选中的 Key，并移除 URL 中客户端传入的 `key`，避免同时携带不同的凭据。日志中的 `client`、`keyPool`、`upstreamPath` 用于核对实际路由；修改配置后重启生效。
+
+CC Switch 4.0.47 获取 Gemini 原生模型时只识别 `models[].name` 中的 `models/` 资源名前缀。若上游返回裸模型 ID，即使 HTTP 200，客户端仍会得到空列表。网关对原生 `GET /v1beta/models` / `/v1alpha/models` 自动补此前缀，保留分页和其他元数据；不会据此补写生成方法或宣称模型渠道可用。模型列表成功后仍需单独验证生成请求。
+
+若已确认同一模型的 `generateContent` 能生成，而 `streamGenerateContent` 空流或长期无响应，可在顶层启用 Antigravity 的非流式上游兼容：
+
+```json
+"gemini": {
+  "antigravityStreamViaGenerate": true,
+  "heartbeatMs": 15000,
+  "timeoutMs": 600000
+}
+```
+
+该模式仅作用于明确识别为 Antigravity 的原生 `POST ...:streamGenerateContent`，把上游方法改成 `generateContent` 并移除 `alt=sse`，保留原模型、请求体及选中的 Key。网关立即返回 SSE 响应头，等待期间发送不包含模型信息的 `data: {}` 作为本地传输保活，避免客户端约 60 秒的响应头等待限制。Go GenAI 会把普通 SSE 注释视为非法数据，因此不用注释心跳。上游 JSON 返回后，以一个 Gemini 原生 SSE 事件交付原有内容、工具参数、thoughtSignature、finishReason 和实际用量；缺失的字段保持缺失，不添加 `[DONE]`。回复会在生成结束后整段到达。
+
+`timeoutMs` 是配置的本地总等待保护，不是上游模型的时间限制；重试次数、限流策略和 Key 池沿用现有规则。已建立 SSE 后的错误需要按 Go GenAI 的数值 `error.code` 格式封装，原始错误同时保留在 `upstreamError` 中，不补写原文不存在的状态枚举。客户端取消时中止上游生成。有效 JSON 不会因缺少 finishReason 或候选为空被网关额外拒绝，也不会被网关补成已完成；仅无法解析的正文和明确错误按实际情况处理。默认关闭；设为 false 恢复原生流式透传。重启生效，健康检查的 `gemini` 字段和请求日志中的 `geminiMode` 显示当前配置和实际路径。
+
+若出现 `HTTP 200` 但 `events=0`，不能单凭事件数认定是解析错误。失败日志的 `upstreamBodyBytes`、`upstreamContentType`、`upstreamContentEncoding` 记录实际收到的正文和格式；`emptyStream=true` 表示上游响应正常结束且正文为 0 字节。非空、未识别的响应会保留有界正文前缀。`upstreamAlt` 显示原生请求的响应格式参数，缺省记为 `default`，不会输出完整查询串或认证信息。排查时可用 `node gateway.js --no-retry` 暂时只发一次请求，并将上游请求 ID 提供给渠道方追踪空响应；网关不会因此认定 Key 失效或自行改用其他客户端的 Key。
+
 ### 3d. 429 的两种成因必须分开：否则会死锁
 
-中转把「模型整体没容量」也塞进 429 里，body 就一句：
+有些上游以 HTTP 429 返回如下正文：
 
 ```json
 {"error":{"message":"Service Unavailable","type":"error"},"type":"error"}
 ```
 
-这跟「这把 key 超额度了」完全是两回事，但状态码一样。以前一律当限流处理，后果是：
+该状态码和正文不能单独证明 Key 配额耗尽或模型整体无容量。以前按错误直接添加本地冷却，会出现以下连锁问题：
 
 1. Claude Code 每次调用 Bash 前都会发一个 `claude-haiku` 的**安全分类请求**
 2. haiku 没容量 → 429 → 两把 key 一起进冷却（60s，翻倍到 600s）
@@ -464,7 +510,7 @@ node gateway.js --keys sk-aaa,sk-bbb
 
 现在：
 
-- 失败文案命中 `Service Unavailable` / `无可用渠道` / `get_channel_failed`，且**不含**配额类字样（`quota` / `余额` / `rpm` / `rate limit`…）→ 按上游暂不可用处理，不推断 key 配额耗尽或所有渠道都不可用。
+- 保留真实上游 HTTP 状态与完整错误字段。汇总 `get_channel_failed` 中的 rate limit、权限或凭据字样不被外推成用户配额或全模型状态；上游未提供的 TPM、RPM、上下文窗口和用量保持未知。
 - 此类错误**不冷却 key，也不默认冷却模型**。Claude 默认保留当前 key / 会话；OpenAI 或开启 `retry.anthropicRotateOnUnavailable` 时可以切换尝试。达到渠道失败次数上限后返回本次错误；模型冷却和模型降级都需要显式配置。
 - 冷却槽位按 `模型` 分开存，`haiku` 挂了不影响 `opus`，日志里能看到 `模型: xxx`
 - `/__gateway/stats` 的 `keys[].coolingByModel` 能看到每个模型上各自的剩余冷却
@@ -474,6 +520,8 @@ WARN Claude 上游暂不可用，保留当前会话和 key status=429 session=�
 ```
 
 两把 key 都返回同一句 `Service Unavailable`，说明这两次调用都未能获得服务；这不足以证明全部模型渠道都没容量，也不能确认 key 配额耗尽。应结合上游请求 ID、分组和渠道日志继续核对。
+
+上游 HTTP 错误用 `statusOrigin=upstream-http` 标记；HTTP 200 内明确提供的数值错误码用 `upstream-error-code` 标记；必要的协议封装或网关自行生成的错误用 `gateway-protocol-adaptation` 标记。本地等待、次数与重试预算用 `gateway-config` 标记，不能作为上游渠道限制。上游正文、原始错误代码与提供的限流头独立保留；不添加 `param:null` 等默认错误字段，也不把缺失的 token 用量写成 0。大请求不会被自动削减配置的重试次数。
 
 ### 4. compaction 400 剥离加密块
 
@@ -608,7 +656,7 @@ WARN 上下文接近模型窗口（180K/200K tokens，90.0%） → 可按需 /co
 
 `compact.minMaxTokens` 默认 8192，仅补输出总预算；默认不改 effort。
 `max_tokens` 包括模型思考等输出，补预算不保证一定产生可用摘要。
-`/v1/messages/count_tokens` 的本地结果仍是估算，日志明确标出，容量提醒使用上游实际响应用量。
+`/v1/messages/count_tokens` 的兼容结果是本地估算，响应头 x-gateway-data-origin=gateway-estimate 与日志明确标出；它不代表上游实际用量或端点支持状态，容量提醒使用上游实际响应用量。
 
 摘要短于 `compact.minSummaryChars`（默认 200 字符）时会提示核对。
 若 `stopReason=stop_sequence`，说明上游报告命中停止序列，本身不代表异常；
@@ -882,9 +930,9 @@ DNS 或网络不通，同上，优先查代理。
 | `model.contextWindows` | `{}` | 精确响应模型 ID 对应的已确认窗口；优先于上游 `/models` 元数据，没有来源时标为未知 |
 | `upstream.anthropicBeta` | 空 | 给 Claude 请求额外补的 `anthropic-beta`，留空则只透传客户端的 |
 | `upstream.apiKeys` | `[]` | 多 key 池，429 / 渠道不可用时自动换 key |
+| `upstream.antigravityApiKey` | `""` | Antigravity 专用 Key，不占用通用列表序号，优先于旧的分配/复用规则 |
 | `upstream.keyRouting` | `null` | 按去重后的 key 序号隔离协议，例如 `{ "anthropic": [1], "openai": [2] }`；重试不跨池 |
-| `upstream.keyCooldownMs` | 60000 | 被限流的 key 冷却多久（反复被限流按 2 倍递增） |
-| `upstream.keyMaxCooldownMs` | 600000 | key 冷却时间上限 |
+| `upstream.clientKeyRouting` | `{}` | 客户端显式复用现有凭据池，例如 `{ "antigravity": "anthropic" }`；共享冷却，保留请求协议 |
 | `retry.maxAttempts` | 6 | 单次请求最多尝试次数（含首次） |
 | `retry.rateLimitMaxAttempts` | 2 | 令牌/请求限流的尝试上限；HTTP 200 中的错误也计入 |
 | `retry.maxElapsedMs` | 60000 | 失败后的重试总耗时预算，从接收请求起算；首次请求使用原首字超时，成功推流后使用空闲超时；0 表示不限 |
@@ -898,8 +946,8 @@ DNS 或网络不通，同上，优先查代理。
 | `retry.channelDelayMs` | 400 | 允许切换路由时的短等待上限；保持原路由时使用指数退避 |
 | `model.cooldownMs` | 0 | 模型自主冷却，默认关闭；显式设为正数可启用本地快速失败窗口 |
 | `model.maxCooldownMs` | 0 | 显式启用模型冷却时的递增上限；0 使用基础冷却时长 |
-| `model.fallback` | `[]` | OpenAI 协议的降级链（默认空=不降级）。填了也只能是同协议，`claude-*` 会被过滤 |
-| `model.anthropicFallback` | `[]` | Claude 协议的降级链（默认空=不降级，客户端选什么就用什么）。填了也只能是同协议，`gpt-*` 会被过滤 |
+| `model.fallback` | `[]` | OpenAI 路径的显式备用模型列表；不按模型名称推断接口支持，始终保持原请求协议 |
+| `model.anthropicFallback` | `[]` | Anthropic 路径的显式备用模型列表；默认空，不按模型名称自行排除候选 |
 | `retry.circuitBreaker` | `{threshold:3, cooldownMs:15000}` | 连续 N 次网络失败后熔断，期间直接返回 503 |
 | `retry.statuses` | 见上 | 触发重试的状态码 |
 | `retry.baseDelayMs` / `maxDelayMs` | 700 / 20000 | 无服务器等待提示时的退避区间；不会截短 `Retry-After` |
@@ -944,8 +992,8 @@ DNS 或网络不通，同上，优先查代理。
 日志中的 `status=200 kind=stream-error` 只表示 HTTP 连接成功。若流中的错误是
 `rate_limit_exceeded` / `too_many_requests`，实际是上游的令牌限流。
 网关会记录 `status=200 errorStatus=429`，无加密状态时可在首个有效输出前切换 key / 会话重试，
-最多尝试 `retry.rateLimitMaxAttempts` 次。失败时向客户端返回 HTTP 429 和原错误码，
-并让失败 key 在当前模型上冷却；后续请求命中冷却会立即失败，不再重复发送大包。
+最多尝试 `retry.rateLimitMaxAttempts` 次。失败时向客户端返回 HTTP 429 和原错误码。
+只有上游给出等待时间才会设置 key 冷却。后续请求若没有可用 key，会收到剩余等待时间。
 `Retry-After`、毫秒等待头及耗尽的 `x-ratelimit-reset-*` 都会用于等待；
 等待超出重试预算时立即返回错误并保留 `Retry-After`。
 

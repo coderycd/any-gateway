@@ -35,6 +35,56 @@ function send(target, cfg = {}, extra = {}) {
     ...extra });
 }
 
+test('HTTP 200 with an empty SSE body reports actual bytes instead of a parser failure', async (t) => {
+  const port = await listen(t, http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end();
+    });
+  }));
+  const result = await send(`http://127.0.0.1:${port}/v1beta/models/gemini-example:streamGenerateContent`, {}, { expectStream: true });
+  assert.equal(result.kind, 'stream-ended');
+  assert.equal(result.upstreamHttpStatus, 200);
+  assert.equal(result.upstreamBodyBytes, 0);
+  assert.equal(result.upstreamContentType, 'text/event-stream');
+  assert.equal(result.emptyStream, true);
+  assert.equal(result.errorOrigin, 'upstream');
+  assert.match(result.errorText, /响应体为 0 字节/);
+});
+
+test('non-empty malformed SSE records response format and a bounded preview', async (t) => {
+  const port = await listen(t, http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(JSON.stringify({ candidates: [], diagnostic: 'x'.repeat(1800) }));
+    });
+  }));
+  const result = await send(`http://127.0.0.1:${port}/stream`, {}, { expectStream: true });
+  assert.equal(result.kind, 'stream-ended');
+  assert.equal(result.emptyStream, false);
+  assert.ok(result.upstreamBodyBytes > 1800);
+  assert.equal(result.upstreamContentEncoding, 'identity');
+  assert.match(result.errorText, /candidates/);
+  assert.ok(result.errorText.length < 1600);
+});
+
+test('a first-event timeout is not misclassified as a completed empty stream', async (t) => {
+  const port = await listen(t, http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.flushHeaders();
+    });
+  }));
+  const result = await send(`http://127.0.0.1:${port}/stream`, {}, { expectStream: true, firstEventMs: 150 });
+  assert.equal(result.kind, 'stream-timeout');
+  assert.equal(result.emptyStream, false);
+  assert.equal(result.upstreamBodyBytes, 0);
+  assert.equal(result.errorOrigin, 'gateway');
+});
+
 test('direct request milestones distinguish a fresh connection from keepalive reuse', async (t) => {
   const port = await listen(t, http.createServer((req, res) => {
     req.resume();

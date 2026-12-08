@@ -61,7 +61,8 @@ async function fixture(t, handle, override = {}) {
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
-      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const body = raw ? JSON.parse(raw) : {};
       const record = { at: Date.now(), path: req.url, headers: req.headers, body };
       requests.push(record);
       handle(res, record, requests);
@@ -132,6 +133,7 @@ async function fixture(t, handle, override = {}) {
   await waitReady();
   return {
     requests, output: () => output,
+    get: (pathname, headers = {}) => fetch(`${base}${pathname}`, { headers }),
     post: (body = {}, options = {}) => fetch(`${base}${options.path || '/v1/responses'}`, {
       method: 'POST',
       body: JSON.stringify({ model: MODEL, stream: true, reasoning: { effort: 'xhigh' }, input: [{ role: 'user', content: 'hi' }], ...body }),
@@ -170,6 +172,21 @@ test('isolated key pools reject overlapping, missing and invalid assignments', (
   assert.equal(codex.coolingLeft('model'), 0);
 });
 
+test('overlapping responses honor the latest outstanding upstream deadline for this key/model', () => {
+  const pool = createKeyPools(['only-key']).shared;
+  const key = pool.pick('model');
+  pool.penalize(key, 'rate-limit', 'model', 30000);
+  const deadline = pool.until(key, 'model');
+  assert.ok(pool.coolingFor(key, 'model') > 0);
+  for (const hint of [2000, 0, null]) {
+    pool.penalize(key, 'rate-limit', 'model', hint);
+    assert.equal(pool.until(key, 'model'), deadline);
+  }
+  pool.reward(key, 'model');
+  assert.equal(pool.until(key, 'model'), deadline);
+  assert.equal(pool.coolingLeft('other-model'), 0);
+});
+
 function anthropicSuccess(res, body) {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   event(res, 'message_start', { message: { id: 'msg_keys', type: 'message', role: 'assistant',
@@ -182,6 +199,463 @@ function anthropicSuccess(res, body) {
 const isolatedRouting = { anthropic: [1], openai: [2] };
 const claudeRequest = { model: 'claude-fable-5-2', messages: [{ role: 'user', content: 'hello' }],
   metadata: { user_id: 'user_abc_account_def_session_claude' } };
+
+test('direct Antigravity key preserves Gemini requests and overrides a legacy client alias', async (t) => {
+  const gw = await fixture(t, (res, req) => {
+    if (req.path.includes('streamGenerateContent')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      return res.end(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] })}\n\n`);
+    }
+    success(res, req.body);
+  }, { upstream: { keyRouting: { ...isolatedRouting, antigravity: [] },
+    clientKeyRouting: { antigravity: 'anthropic' }, antigravityApiKey: '  sk-antigravity-direct  ' } });
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] };
+  const response = await gw.post(body, { path: '/v1beta/models/gemini-example:streamGenerateContent?alt=sse',
+    body: JSON.stringify(body), headers: { 'user-agent': 'Antigravity/1.0', authorization: 'Bearer sk-bad-key', 'x-goog-api-key': 'sk-bad-key' } });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /STOP/);
+  assert.equal(gw.requests[0].headers.authorization, 'Bearer sk-antigravity-direct');
+  assert.equal(gw.requests[0].headers['x-goog-api-key'], 'sk-antigravity-direct');
+  assert.deepEqual(gw.requests[0].body, body);
+  assert.equal(gw.requests[0].headers['anthropic-version'], undefined);
+  await (await gw.post()).text();
+  assert.equal(gw.requests[1].headers.authorization, 'Bearer sk-good-key');
+  assert.match(gw.output(), /keyRoutingSource=antigravityApiKey/);
+  assert.doesNotMatch(gw.output(), /sk-antigravity-direct/);
+  assert.equal((await gw.stats()).antigravityKeyConfigured, true);
+});
+
+test('an empty Antigravity assignment asks for the dedicated field and works after it is filled', async (t) => {
+  const gw = await fixture(t, (res, req) => success(res, req.body), {
+    upstream: { keyRouting: { ...isolatedRouting, antigravity: [] }, antigravityApiKey: '' },
+  });
+  const denied = await gw.post({}, { headers: { 'user-agent': 'Antigravity/1.0' } });
+  assert.equal(denied.status, 503);
+  assert.match((await denied.json()).error.message, /upstream.antigravityApiKey/);
+  assert.equal(gw.requests.length, 0);
+  await gw.restart('sk-bad-key', { upstream: { antigravityApiKey: 'sk-antigravity-direct' } });
+  const response = await gw.post({}, { headers: { 'user-agent': 'Antigravity/1.0' } });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(gw.requests[0].headers.authorization, 'Bearer sk-antigravity-direct');
+});
+
+test('direct Antigravity key works with a shared pool without mixing client credentials', async (t) => {
+  const gw = await fixture(t, (res, req) => success(res, req.body), {
+    upstream: { keyRouting: null, antigravityApiKey: 'sk-antigravity-direct' },
+  });
+  const response = await gw.post({}, { headers: { 'user-agent': 'Antigravity/1.0', 'x-api-key': 'sk-bad-key' } });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(gw.requests[0].headers.authorization, 'Bearer sk-antigravity-direct');
+  assert.equal(gw.requests[0].headers['x-api-key'], undefined);
+  await (await gw.post()).text();
+  assert.equal(gw.requests[1].headers.authorization, 'Bearer sk-bad-key');
+});
+
+test('Antigravity explicitly reuses the first key while Gemini remains native and Codex keeps its pool', async (t) => {
+  const gw = await fixture(t, (res, req) => {
+    if (req.path.includes('streamGenerateContent')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      return res.end(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] })}\n\n`);
+    }
+    if (req.path === '/v1/messages') return anthropicSuccess(res, req.body);
+    success(res, req.body);
+  }, { upstream: { keyRouting: isolatedRouting, clientKeyRouting: { antigravity: 'anthropic' } } });
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }], generationConfig: { temperature: 0.5 } };
+  const response = await gw.post(body, { path: '/v1beta/models/gemini-example:streamGenerateContent?alt=sse',
+    body: JSON.stringify(body), headers: { 'user-agent': 'Antigravity/1.0',
+      authorization: 'Bearer sk-bad-key', 'x-goog-api-key': 'sk-bad-key' } });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /STOP/);
+  const native = gw.requests[0];
+  assert.equal(native.path, '/v1beta/models/gemini-example:streamGenerateContent?alt=sse');
+  assert.equal(native.headers.authorization, 'Bearer sk-bad-key');
+  assert.equal(native.headers['x-goog-api-key'], 'sk-bad-key');
+  assert.equal(native.headers['anthropic-version'], undefined);
+  assert.equal(native.headers['x-api-key'], undefined);
+  assert.deepEqual(native.body, body);
+  await (await gw.post()).text();
+  assert.equal(gw.requests[1].headers.authorization, 'Bearer sk-good-key');
+  await (await gw.post(claudeRequest, { path: '/v1/messages' })).text();
+  assert.equal(gw.requests[2].headers.authorization, 'Bearer sk-bad-key');
+  assert.match(gw.output(), /keyRoutingSource=clientKeyRouting/);
+  assert.deepEqual((await gw.stats()).clientKeyRouting, { antigravity: 'anthropic' });
+});
+
+test('Antigravity client mapping to an empty pool refuses other client and shared keys', async (t) => {
+  const gw = await fixture(t, (res, req) => success(res, req.body), {
+    upstream: { keyRouting: { anthropic: [], openai: [1, 2] }, clientKeyRouting: { antigravity: 'anthropic' } },
+  });
+  const response = await gw.post({}, { headers: { 'user-agent': 'Antigravity/1.0', authorization: 'Bearer sk-good-key' } });
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).error.code, 'client_key_pool_empty');
+  assert.equal(gw.requests.length, 0);
+});
+
+test('Antigravity Chat Completions streams its first token through its own key pool', async (t) => {
+  let release;
+  t.after(() => release?.());
+  const gw = await fixture(t, (res, req) => {
+    if (req.path === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ data: [] }));
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'hello' } }] })}\n\n`);
+    release = () => { res.end('data: [DONE]\n\n'); };
+  }, { upstream: { apiKeys: ['sk-bad-key', 'sk-good-key', 'sk-antigravity-key'],
+    keyRouting: { anthropic: [1], openai: [2], antigravity: [3] } } });
+  const body = { model: 'gemini-example', stream: true, messages: [{ role: 'user', content: 'hello' }] };
+  const response = await gw.post(body, { path: '/v1/chat/completions', body: JSON.stringify(body),
+    headers: { 'user-agent': 'Antigravity/1.0', 'x-goog-api-client': 'test/1.0' }, signal: AbortSignal.timeout(2000) });
+  assert.equal(response.status, 200);
+  release();
+  assert.match(await response.text(), /hello/);
+  assert.equal(gw.requests[0].headers.authorization, 'Bearer sk-antigravity-key');
+  assert.equal(gw.requests[0].headers['user-agent'], 'Antigravity/1.0');
+  assert.equal(gw.requests[0].headers['x-goog-api-client'], 'test/1.0');
+  assert.deepEqual(gw.requests[0].body, body);
+  const models = await gw.get('/v1/models', { 'user-agent': 'Antigravity/1.0' });
+  assert.equal(models.status, 200);
+  await models.text();
+  assert.equal(gw.requests[1].headers.authorization, 'Bearer sk-antigravity-key');
+  assert.equal(gw.requests[1].headers.session_id, undefined);
+  assert.equal(gw.requests[1].headers.conversation_id, undefined);
+  assert.deepEqual((await gw.stats()).keys.map((entry) => entry.protocol), ['anthropic', 'openai', 'antigravity']);
+});
+
+const geminiPath = '/v1beta/models/gemini-example:streamGenerateContent?alt=sse';
+const geminiBody = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+  generationConfig: { maxOutputTokens: 32, thinkingConfig: { thinkingBudget: 16 } },
+  tools: [{ functionDeclarations: [{ name: 'lookup', parameters: { type: 'OBJECT' } }] }] };
+const geminiResult = { candidates: [{ index: 0, finishReason: 'STOP', content: { role: 'model', parts: [
+  { text: 'thinking', thought: true, thoughtSignature: 'opaque-reasoning-signature' },
+  { functionCall: { name: 'lookup', args: { q: '中文' } }, thoughtSignature: 'opaque-tool-signature' },
+  { text: 'OK' },
+] } }], modelVersion: 'gemini-example', responseId: 'native-response',
+usageMetadata: { promptTokenCount: 33, candidatesTokenCount: 13, thoughtsTokenCount: 4, cachedContentTokenCount: 7 } };
+const geminiConfig = { gemini: { antigravityStreamViaGenerate: true, heartbeatMs: 10, timeoutMs: 1500 },
+  upstream: { apiKeys: ['sk-bad-key', 'sk-good-key', 'sk-gemini-key'],
+    keyRouting: { anthropic: [1], openai: [2], antigravity: [3] } } };
+const geminiOptions = { path: geminiPath, body: JSON.stringify(geminiBody),
+  headers: { 'user-agent': 'Antigravity/1.0', accept: 'text/event-stream' } };
+function geminiFrames(text) {
+  // Matches the Go GenAI SDK: every nonempty line must be data containing JSON.
+  return text.split('\n').filter(Boolean).map((line) => {
+    assert.ok(line.startsWith('data: '), line);
+    return JSON.parse(line.slice(6));
+  });
+}
+
+test('Gemini bridge sends headers and JSON heartbeats before slow generation and preserves tools/signatures', async (t) => {
+  let release;
+  const gw = await fixture(t, (res) => {
+    release = () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(geminiResult));
+    };
+  }, { ...geminiConfig, timeout: { firstEventMs: 30, headersMs: 30 } });
+  const response = await gw.post({}, { ...geminiOptions, signal: AbortSignal.timeout(1000) });
+  assert.equal(response.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+  assert.equal(response.headers.get('x-gateway-gemini-mode'), 'generate-content');
+  for (let n = 0; !release && n < 100; n++) await delay(5);
+  assert.ok(release);
+  await delay(90); // The ordinary 30 ms upstream timeout must not kill this mode.
+  release();
+  const frames = geminiFrames(await response.text());
+  assert.ok(frames.length > 2);
+  assert.ok(frames.slice(0, -1).every((frame) => JSON.stringify(frame) === '{}'));
+  assert.deepEqual(frames.at(-1), geminiResult);
+  const request = gw.requests[0];
+  assert.equal(request.path, '/v1beta/models/gemini-example:generateContent');
+  assert.deepEqual(request.body, geminiBody);
+  assert.equal(request.headers.accept, 'application/json');
+  assert.equal(request.headers.authorization, 'Bearer sk-gemini-key');
+  assert.equal(request.headers['x-goog-api-key'], 'sk-gemini-key');
+  assert.equal(request.headers.session_id, 'client-session'); // The caller's header is preserved, not synthesized.
+  assert.equal(request.headers['x-api-key'], undefined);
+  const stats = await gw.stats();
+  assert.equal(stats.ok, 1);
+  assert.equal(stats.attempts, 1);
+  const recent = await gw.admin('/__gateway/recent');
+  assert.equal(recent[0].geminiMode, 'generate-content');
+  assert.equal(recent[0].usage.inputTokens, 33);
+  assert.equal(recent[0].usage.outputTokens, 13);
+  assert.equal(recent[0].usage.terminal, 'gemini.finish');
+});
+
+test('Gemini bridge errors use numeric native API codes after SSE headers are committed', async (t) => {
+  const gw = await fixture(t, (res) => jsonError(res, {
+    code: 'rate_limit', message: 'quota exhausted', status: 'RESOURCE_EXHAUSTED',
+  }, 429), { ...geminiConfig, retry: { maxAttempts: 1 } });
+  const response = await gw.post({}, geminiOptions);
+  const frames = geminiFrames(await response.text());
+  const error = frames.at(-1).error;
+  assert.equal(error.code, 429);
+  assert.equal(error.message, 'quota exhausted');
+  assert.equal(error.status, 'RESOURCE_EXHAUSTED');
+  assert.equal((await gw.stats()).failed, 1);
+  assert.equal((await gw.stats()).ok, 0);
+});
+
+test('Gemini bridge reports explicit HTTP 200 errors and unparseable bodies', async (t) => {
+  const bodies = [JSON.stringify({ error: { code: 500, message: 'native upstream failed' } }), '',
+    '{invalid json', 'null' ];
+  const gw = await fixture(t, (res, req, requests) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(bodies[requests.length - 1]);
+  }, { ...geminiConfig, retry: { maxAttempts: 1 } });
+  for (const body of bodies) {
+    const response = await gw.post({}, geminiOptions);
+    const error = geminiFrames(await response.text()).at(-1).error;
+    assert.ok(error.code >= 400, body);
+  }
+  const stats = await gw.stats();
+  assert.equal(stats.failed, bodies.length);
+  assert.equal(stats.ok, 0);
+});
+
+test('Gemini bridge preserves valid upstream JSON without adding completion, candidates or limits', async (t) => {
+  const responses = [{ candidates: [] }, {},
+    { candidates: [{ content: { parts: [{ text: 'provided text' }] } }] },
+    { usageMetadata: { promptTokenCount: 12 } }];
+  const gw = await fixture(t, (res, req, requests) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(responses[requests.length - 1]));
+  }, geminiConfig);
+  for (const upstream of responses) {
+    const frames = geminiFrames(await (await gw.post({}, geminiOptions)).text());
+    assert.deepEqual(frames.at(-1), upstream);
+    assert.ok(frames.slice(0, -1).every((frame) => Object.keys(frame).length === 0));
+    assert.equal(frames.at(-1).candidates?.[0]?.finishReason, undefined);
+  }
+  const recent = await gw.admin('/__gateway/recent');
+  assert.equal(recent[0].usage.inputTokens, undefined);
+  assert.equal(recent[0].usage.outputTokens, undefined);
+  assert.equal(recent[3].usage.inputTokens, 12);
+  assert.equal(recent[3].usage.outputTokens, undefined);
+  assert.equal(recent[3].usage.reasoningTokens, undefined);
+});
+
+test('actual upstream HTTP errors retain root fields, details and status without added defaults', async (t) => {
+  const upstream = { request_id: 'upstream-original-id', error: { code: 'get_channel_failed',
+    message: 'rate limit | permission denied', status: 'UPSTREAM_PROVIDED', details: [{ reason: 'original' }] } };
+  const gw = await fixture(t, (res) => {
+    res.writeHead(500, { 'content-type': 'application/json', 'x-ratelimit-limit-requests': '17' });
+    res.end(JSON.stringify(upstream));
+  }, { retry: { maxAttempts: 1 } });
+  const response = await gw.post();
+  assert.equal(response.status, 500);
+  assert.equal(response.headers.get('x-gateway-status-origin'), 'upstream-http');
+  assert.equal(response.headers.get('x-ratelimit-limit-requests'), '17');
+  assert.deepEqual(await response.json(), upstream);
+  assert.equal((await gw.stats()).retry429, 0);
+});
+
+test('Gemini bridge keeps upstream mixed channel errors and their actual HTTP statuses', async (t) => {
+  const error = { code: 'get_channel_failed', type: 'new_api_error',
+    message: 'vertex invalid_grant: account not found | Permission aiplatform.endpoints.predict denied | channel request rate limit' };
+  const statuses = [500, 503, 429];
+  const gw = await fixture(t, (res, req, requests) => jsonError(res, error, statuses[requests.length - 1]),
+    { ...geminiConfig, retry: { maxAttempts: 1 } });
+  for (const status of statuses) {
+    const response = await gw.post({}, geminiOptions);
+    const frame = geminiFrames(await response.text()).at(-1);
+    assert.equal(frame.error.code, status);
+    assert.equal(frame.error.status, undefined);
+    assert.deepEqual(frame.upstreamError, error);
+    assert.deepEqual(frame.upstreamResponse, { error });
+    assert.equal(frame.error.gateway.upstreamHttpStatus, status);
+    assert.equal(frame.error.gateway.statusOrigin, 'upstream-http');
+  }
+  assert.equal((await gw.stats()).sessions.cooling, 0);
+  assert.doesNotMatch(gw.output(), /换 key 无解|模型级故障|已切换上游会话/);
+});
+
+test('Gemini bridge preserves upstream root metadata and real retry headers after SSE starts', async (t) => {
+  const original = { request_id: 'original-rid', vendor_field: { trace: 'kept' },
+    error: { message: 'backend overloaded', code: 'get_channel_failed', details: [{ reason: 'provided' }] } };
+  const gw = await fixture(t, (res) => {
+    res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '19', 'x-ratelimit-limit-requests': '7' });
+    res.end(JSON.stringify(original));
+  }, { ...geminiConfig, retry: { maxAttempts: 1 } });
+  const result = geminiFrames(await (await gw.post({}, geminiOptions)).text()).at(-1);
+  assert.deepEqual(result.upstreamResponse, original);
+  assert.deepEqual(result.upstreamError, original.error);
+  assert.equal(result.request_id, original.request_id);
+  assert.deepEqual(result.vendor_field, original.vendor_field);
+  assert.equal(result.error.gateway.upstreamRetryHeaders['retry-after'], '19');
+  assert.equal(result.error.gateway.upstreamRetryHeaders['x-ratelimit-limit-requests'], '7');
+  assert.equal(result.error.gateway.retryAfterMs, 19000);
+  assert.equal(result.error.status, undefined);
+});
+
+test('Gemini bridge forwards a safety-blocked native response without inventing candidates', async (t) => {
+  const blocked = { promptFeedback: { blockReason: 'SAFETY' }, usageMetadata: { promptTokenCount: 9 } };
+  const gw = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(blocked));
+  }, geminiConfig);
+  assert.deepEqual(geminiFrames(await (await gw.post({}, geminiOptions)).text()).at(-1), blocked);
+});
+
+test('Gemini bridge limits waiting before and after upstream headers and cancels the upstream', async (t) => {
+  let closed = 0;
+  const gw = await fixture(t, (res, req, requests) => {
+    res.on('close', () => closed++);
+    if (requests.length === 2) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.flushHeaders();
+      res.write('{"candidates":[');
+    }
+  }, { ...geminiConfig, gemini: { ...geminiConfig.gemini, timeoutMs: 100 }, retry: { maxAttempts: 1 } });
+  for (let n = 0; n < 2; n++) {
+    const response = await gw.post({}, { ...geminiOptions, signal: AbortSignal.timeout(2000) });
+    assert.equal(geminiFrames(await response.text()).at(-1).error.code, 504);
+  }
+  for (let n = 0; closed < 2 && n < 100; n++) await delay(5);
+  assert.equal(closed, 2);
+});
+
+test('Gemini bridge aborts generation when the client cancels and does not retry it', async (t) => {
+  let closed = false;
+  const gw = await fixture(t, (res) => {
+    res.on('close', () => { closed = true; });
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.flushHeaders();
+  }, geminiConfig);
+  const response = await gw.post({}, geminiOptions);
+  for (let n = 0; !gw.requests.length && n < 100; n++) await delay(5);
+  await response.body.cancel();
+  for (let n = 0; !closed && n < 100; n++) await delay(5);
+  assert.ok(closed);
+  assert.equal(gw.requests.length, 1);
+  assert.equal((await gw.stats()).clientClosed, 1);
+});
+
+test('Gemini bridge retries a transient failure before emitting the final native result', async (t) => {
+  const gw = await fixture(t, (res, req, requests) => {
+    if (requests.length === 1) return jsonError(res, { message: 'temporary backend failure' }, 503);
+    const timer = setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(geminiResult));
+    }, 90);
+    res.once('close', () => clearTimeout(timer));
+  }, { ...geminiConfig, retry: { maxElapsedMs: 40 } });
+  const frames = geminiFrames(await (await gw.post({}, geminiOptions)).text());
+  assert.ok(frames.every((frame) => !frame.error));
+  assert.deepEqual(frames.at(-1), geminiResult);
+  assert.equal(gw.requests.length, 2);
+  assert.ok(gw.requests.every((req) => req.headers.authorization === 'Bearer sk-gemini-key'));
+  assert.ok(gw.requests.every((req) => JSON.stringify(req.body) === JSON.stringify(geminiBody)));
+});
+
+test('Gemini bridge rejects unexpected SSE from generateContent and leaves other clients native', async (t) => {
+  const gw = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify(geminiResult)}\n\n`);
+  }, { ...geminiConfig, retry: { maxAttempts: 1 } });
+  const bridged = geminiFrames(await (await gw.post({}, geminiOptions)).text());
+  assert.equal(bridged.at(-1).error.code, 502);
+  const native = await gw.post({}, { ...geminiOptions, headers: { 'user-agent': 'AnotherClient/1.0' } });
+  assert.deepEqual(geminiFrames(await native.text()), [geminiResult]);
+  assert.equal(gw.requests[1].path, geminiPath);
+  assert.equal(native.headers.get('x-gateway-gemini-mode'), null);
+});
+
+test('native Gemini model discovery repairs bare resource names and leaves OpenAI lists intact', async (t) => {
+  const gw = await fixture(t, (res, req) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(req.path.startsWith('/v1beta/models')
+      ? { models: [{ name: 'gemini-example', supportedGenerationMethods: null }], nextPageToken: 'page-2' }
+      : { data: [{ id: 'gemini-example' }] }));
+  });
+  const native = await gw.get('/v1beta/models?pageSize=20');
+  assert.equal(native.status, 200);
+  const raw = await native.text();
+  assert.equal(Number(native.headers.get('content-length')), Buffer.byteLength(raw));
+  assert.deepEqual(JSON.parse(raw), {
+    models: [{ name: 'models/gemini-example', supportedGenerationMethods: null }], nextPageToken: 'page-2',
+  });
+  const openai = await gw.get('/v1/models');
+  assert.deepEqual(await openai.json(), { data: [{ id: 'gemini-example' }] });
+  assert.equal(gw.requests[0].path, '/v1beta/models?pageSize=20');
+});
+
+test('Antigravity native Gemini paths and credentials are forwarded without OpenAI body fields', async (t) => {
+  const gw = await fixture(t, (res, req) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(req.path.startsWith('/v1beta/models?') ? { models: [] } : { candidates: [] }));
+  }, { upstream: { keyRouting: { anthropic: [], openai: [2], antigravity: [1] } },
+    model: { force: 'gpt-do-not-inject' } });
+  const headers = { 'x-gateway-client': 'antigravity', 'x-goog-api-key': 'client-old-key' };
+  const models = await gw.get('/v1beta/models?pageSize=20&key=client-old-key', headers);
+  assert.equal(models.status, 200);
+  await models.text();
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }], generationConfig: { temperature: 0.5 } };
+  const response = await gw.post(body, { path: '/v1beta/models/gemini-example:generateContent',
+    body: JSON.stringify(body), headers: { ...headers, session_id: '' } });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.deepEqual(gw.requests.map((r) => r.path), ['/v1beta/models?pageSize=20', '/v1beta/models/gemini-example:generateContent']);
+  assert.ok(gw.requests.every((r) => r.headers.authorization === 'Bearer sk-bad-key' &&
+    r.headers['x-goog-api-key'] === 'sk-bad-key' && r.headers['x-gateway-client'] === undefined));
+  assert.deepEqual(gw.requests[1].body, body);
+});
+
+test('Antigravity empty upstream streams return HTTP 502 with response diagnostics', async (t) => {
+  const gw = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end();
+  }, { retry: { maxAttempts: 1 }, upstream: { keyRouting: isolatedRouting } });
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] };
+  const response = await gw.post(body, {
+    path: '/v1beta/models/gemini-example:streamGenerateContent?alt=sse', body: JSON.stringify(body),
+    headers: { 'user-agent': 'Antigravity/1.0' },
+  });
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get('x-gateway-attempts'), '1');
+  const error = await response.json();
+  assert.match(error.error.message, /响应体为 0 字节/);
+  assert.equal(error.error.gateway.emptyStream, true);
+  assert.equal(error.error.gateway.upstreamBodyBytes, 0);
+  assert.equal(error.error.gateway.upstreamHttpStatus, 200);
+  assert.equal(gw.requests.length, 1);
+  assert.match(gw.output(), /upstreamAlt=sse/);
+  assert.match(gw.output(), /emptyStream=true/);
+});
+
+test('Antigravity pool uses the requested wire protocol and never borrows an unassigned key', async (t) => {
+  const gw = await fixture(t, (res, req) => anthropicSuccess(res, req.body), {
+    upstream: { keyRouting: { anthropic: [], openai: [2], antigravity: [1] } },
+  });
+  const response = await gw.post(claudeRequest, { path: '/v1/messages', headers: { 'x-gateway-client': 'antigravity' } });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(gw.requests[0].headers['x-api-key'], 'sk-bad-key');
+  assert.equal(gw.requests[0].headers['anthropic-version'], '2023-06-01');
+  await gw.restart('sk-bad-key', { upstream: { keyRouting: { anthropic: [1], openai: [2], antigravity: [] } } });
+  const denied = await gw.post({}, { headers: { 'x-gateway-client': 'antigravity' } });
+  assert.equal(denied.status, 503);
+  assert.equal((await denied.json()).error.code, 'client_key_pool_empty');
+  assert.equal(gw.requests.length, 1);
+});
+
+test('model_not_found preserves upstream HTTP 503 without cooling or rotating a client session', async (t) => {
+  const gw = await fixture(t, (res) => jsonError(res, { code: 'model_not_found', type: 'new_api_error',
+    message: 'No available channel for model gemini-example under group default (distributor)' }, 503),
+    { upstream: { keyRouting: isolatedRouting }, retry: { maxAttempts: 2 } });
+  for (let i = 0; i < 2; i++) {
+    const response = await gw.post({ model: 'gemini-example' }, { path: '/v1/chat/completions' });
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('x-gateway-attempts'), '2');
+    await response.text();
+  }
+  assert.ok(gw.requests.every((r) => r.headers.session_id === 'client-session'));
+  assert.equal((await gw.stats()).sessions.cooling, 0);
+  assert.match(gw.output(), /本次上游返回模型\/渠道错误/);
+});
 
 test('isolated key pools keep concurrent Claude and Codex calls on different keys', async (t) => {
   let releaseClaude;
@@ -216,9 +690,9 @@ test('isolated key pools retry only within the assigned pool and honor its exhau
   let failAll = false;
   const gw = await fixture(t, (res, req) => {
     if (req.path === '/v1/messages') return anthropicSuccess(res, req.body);
-    if (failAll || req.headers.authorization === 'Bearer sk-good-key') return failStream(res);
+    if (failAll || req.headers.authorization === 'Bearer sk-good-key') return failStream(res, rateError, { 'retry-after': '60' });
     success(res, req.body);
-  }, { upstream: { apiKeys: ['sk-bad-key', 'sk-good-key', 'sk-third-key'],
+  }, { retry: { respectRetryAfter: false }, upstream: { apiKeys: ['sk-bad-key', 'sk-good-key', 'sk-third-key'],
     keyRouting: { anthropic: [1], openai: [2, 3] } } });
   const first = await gw.post();
   assert.equal(first.status, 200);
@@ -307,11 +781,11 @@ test('SSE token limit rotates key/session for plaintext history and preserves th
   const stats = await gw.stats();
   assert.equal(stats.retry429, 1);
   assert.equal(stats.ok, 1);
-  assert.ok(stats.keys[0].cooling > 0);
+  assert.equal(stats.keys[0].cooling, 0);
   assert.match(gw.output(), /errorStatus=429/);
 });
 
-test('persistent SSE token limits return 429 after two attempts; repeated calls fail quickly per model', async (t) => {
+test('hintless SSE limits cap each request at two attempts and allow the next POST', async (t) => {
   const gw = await fixture(t, (res, req) => {
     if (req.body.model === MODEL) failStream(res);
     else success(res, req.body);
@@ -319,22 +793,42 @@ test('persistent SSE token limits return 429 after two attempts; repeated calls 
   const response = await gw.post();
   assert.equal(response.status, 429);
   assert.equal(response.headers.get('x-gateway-attempts'), '2');
-  assert.ok(Number(response.headers.get('retry-after')) > 0);
+  assert.equal(response.headers.get('retry-after'), null);
   assert.equal((await response.json()).error.code, 'rate_limit_exceeded');
   assert.equal(gw.requests.length, 2);
   const repeated = await gw.post();
   assert.equal(repeated.status, 429);
-  assert.equal(repeated.headers.get('x-gateway-attempts'), '0');
-  assert.ok(Number(repeated.headers.get('retry-after')) >= 50);
+  assert.equal(repeated.headers.get('x-gateway-attempts'), '2');
+  assert.equal(repeated.headers.get('retry-after'), null);
   await repeated.text();
-  assert.equal(gw.requests.length, 2);
+  assert.equal(gw.requests.length, 4);
   const other = await gw.post({ model: 'gpt-6-astra' });
   assert.equal(other.status, 200);
   await other.text();
 });
 
+test('Claude concurrent-session 429s without a wait allow an immediate client retry even with legacy config', async (t) => {
+  const gw = await fixture(t, (res, req, requests) => {
+    if (requests.length > 2) return anthropicSuccess(res, req.body);
+    res.writeHead(429, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ type: 'error', error: { type: 'new_api_error', message: 'Channel concurrent session limit reached (20), please retry later' } }));
+  }, { upstream: { keyRouting: isolatedRouting, keyCooldownMs: 60000, keyMaxCooldownMs: 600000 }, retry: { anthropicMinAttemptMs: 0 } });
+  const first = await gw.post(claudeRequest, { path: '/v1/messages' });
+  assert.equal(first.status, 429);
+  assert.equal(first.headers.get('retry-after'), null);
+  assert.equal(first.headers.get('x-gateway-attempts'), '2');
+  assert.match((await first.json()).error.message, /Channel concurrent session limit reached/);
+  const retry = await gw.post(claudeRequest, { path: '/v1/messages' });
+  assert.equal(retry.status, 200);
+  await retry.text();
+  assert.equal(gw.requests.length, 3);
+});
+
 test('HTTP 200 JSON errors on the last attempt are failures, including a single-key cooldown', async (t) => {
-  const gw = await fixture(t, (res) => jsonError(res, rateError), {
+  const gw = await fixture(t, (res) => {
+    res.setHeader('retry-after', '3');
+    jsonError(res, rateError);
+  }, {
     upstream: { apiKeys: [] }, retry: { maxAttempts: 1 },
   });
   const response = await gw.post({ stream: false });
@@ -346,7 +840,7 @@ test('HTTP 200 JSON errors on the last attempt are failures, including a single-
   const repeated = await gw.post();
   assert.equal(repeated.status, 429);
   assert.equal(repeated.headers.get('x-gateway-attempts'), '0');
-  assert.ok(Number(repeated.headers.get('retry-after')) >= 50);
+  assert.equal(repeated.headers.get('retry-after'), '3');
   await repeated.text();
   assert.equal(gw.requests.length, 1);
 });
@@ -520,10 +1014,10 @@ const hasCipher = (body) => Array.isArray(body.input) && body.input.some((item) 
 
 test('encrypted history retries on its original key/session and preserves all request state', async (t) => {
   const gw = await fixture(t, (res, req, requests) => {
-    if (requests.length === 1) failStream(res);
+    if (requests.length === 1) failStream(res, rateError, { 'retry-after-ms': '40' });
     else if (req.headers.authorization !== 'Bearer sk-bad-key' || req.headers.session_id !== 'client-session') jsonError(res, invalidCipher, 400);
     else success(res, req.body);
-  }, { upstream: { keyCooldownMs: 40, keyMaxCooldownMs: 100 } });
+  });
   const input = encryptedInput();
   const response = await gw.post({ input, prompt_cache_key: 'client-session' });
   assert.equal(response.status, 200);
@@ -545,7 +1039,7 @@ test('encrypted history retries on its original key/session and preserves all re
 
 test('encrypted history does not use an available incompatible key, including follow-up calls during cooldown', async (t) => {
   const gw = await fixture(t, (res, req) => {
-    if (req.headers.authorization === 'Bearer sk-bad-key') failStream(res);
+    if (req.headers.authorization === 'Bearer sk-bad-key') failStream(res, rateError, { 'retry-after': '60' });
     else jsonError(res, invalidCipher, 400);
   });
   const input = encryptedInput();
@@ -653,12 +1147,12 @@ test('server-side response and conversation references also retain their origina
     else jsonError(res, invalidCipher, 400);
   });
   for (const reference of [{ previous_response_id: 'resp_original' }, { conversation: { id: 'conv_original' } }]) {
-    await gw.admin('/__gateway/reset');
     const response = await gw.post(reference);
     assert.equal(response.status, 429);
+    assert.equal(response.headers.get('x-gateway-attempts'), '2');
     await response.text();
   }
-  assert.equal(gw.requests.length, 2);
+  assert.equal(gw.requests.length, 4);
   assert.ok(gw.requests.every((req) => req.headers.authorization === 'Bearer sk-bad-key' && req.headers.session_id === 'client-session'));
 });
 
@@ -802,6 +1296,7 @@ test('model cooldown responses identify the local decision and preserve the real
   assert.equal(failed.status, 429);
   assert.ok(Number(failed.headers.get('retry-after')) >= Math.ceil(cooldownMs / 1000),
     'the triggering upstream failure must advertise the model cooldown rounded up to seconds');
+  assert.equal(failed.headers.get('x-gateway-retry-after-origin'), 'gateway-policy');
   await failed.text();
   const cooling = await gw.post({ ...claudeRequest, messages: [{ role: 'user', content: 'another request' }] },
     { path: '/v1/messages' });

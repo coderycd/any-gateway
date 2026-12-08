@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node gateway.js",
     "check": "node gateway.js --check",
-    "test": "node test/smoke.js && node --test test/rate-limit.js test/context.js test/stream-lifecycle.js test/retry-budget.js test/upstream-timing.js test/model-cooldown.js",
+    "test": "node test/smoke.js && node --test test/errors.js test/rate-limit.js test/context.js test/stream-lifecycle.js test/retry-budget.js test/upstream-timing.js test/model-cooldown.js test/routing.js",
     "mock": "node test/mock-upstream.js"
   },
   "optionalDependencies": {

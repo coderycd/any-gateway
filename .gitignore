@@ -3,3 +3,6 @@ config.json
 config.json.*
 logs/
 node_modules/
+
+# IDE 本地状态
+.idea/

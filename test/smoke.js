@@ -554,7 +554,7 @@ async function main() {
       });
       assert('先试主模型再换备用模型', models[0] === 'gpt-6-astra' && models.includes('gpt-6.1-sol'), models.join(' -> '));
       assert('降级后请求体里的 model 已改写', models[models.length - 1] === 'gpt-6.1-sol', models[models.length - 1]);
-      assert('日志里记录了降级', out3.includes('降级到备用模型'), '');
+      assert('日志里记录了按配置尝试备用模型', out3.includes('按配置尝试备用模型'), '');
 
       // 主模型已进冷却：下一个请求应直接走备用模型
       const before2 = mock3.state.requests.length;
@@ -1145,7 +1145,7 @@ async function main() {
     }
   }
 
-  // ============ 协议隔离：Claude 路径永不降级成 gpt，反之亦然 ============
+  // ============ 配置的模型 ID 不改变路径协议，也不因名字被丢弃 ============
   {
     const tmpX = fs.mkdtempSync(path.join(os.tmpdir(), 'anygw-xproto-'));
     const mockX = await startMock(0);
@@ -1154,7 +1154,7 @@ async function main() {
         retry: { baseDelayMs: 40, maxDelayMs: 120, maxAttempts: 3, channelMaxAttempts: 1 },
         model: {
           anthropicDefault: 'claude-fable-5-2',
-          // 故意配错：Claude 的备用链里塞 gpt，OpenAI 的备用链里塞 claude
+          // 模型名字不证明上游接口支持；测试显式配置的候选保持原路径协议。
           anthropicFallback: ['gpt-6.1-sol'],
           fallback: ['claude-opus-4-5-20251101'],
         },
@@ -1180,16 +1180,16 @@ async function main() {
       });
 
     try {
-      // 1) Claude 路径：主模型没渠道，配置里写了 gpt 备用也不许用
+      // 1) Anthropic 路径按配置尝试候选，仍使用 Messages 协议。
       const before1 = mockX.state.requests.length;
       const r1 = await post(gwX.base, '/v1/messages', anthBody(), { 'x-test-scenario': 'anth-503' });
       await r1.text();
       await sleep(200);
       const m1 = modelsSent(before1);
-      assert('Claude 路径失败时不会换成 gpt', !m1.some((m) => /^gpt/i.test(m)), m1.join(' -> '));
-      assert('Claude 路径只试过客户端选的模型', m1.every((m) => m === 'claude-fable-5-2'), m1.join(' -> '));
+      assert('Anthropic 路径允许显式配置的 gpt 前缀候选', m1.includes('gpt-6.1-sol'), m1.join(' -> '));
+      assert('备用模型保持 Messages 路径', mockX.state.requests.slice(before1).every((x) => x.path === '/v1/messages'), '');
 
-      // 2) OpenAI 路径：同理，不许被塞 claude
+      // 2) OpenAI 路径按配置尝试候选，仍使用 Responses 协议。
       const before2 = mockX.state.requests.length;
       const r2 = await post(gwX.base, '/v1/responses', Object.assign(sseBody(), { model: 'gpt-6-astra' }), {
         session_id: 'xproto-1',
@@ -1198,13 +1198,13 @@ async function main() {
       await r2.text();
       await sleep(200);
       const m2 = modelsSent(before2);
-      assert('OpenAI 路径失败时不会换成 claude', !m2.some((m) => /^claude/i.test(m)), m2.join(' -> '));
-      assert('OpenAI 路径只试过客户端选的模型', m2.every((m) => m === 'gpt-6-astra'), m2.join(' -> '));
+      assert('OpenAI 路径允许显式配置的 claude 前缀候选', m2.includes('claude-opus-4-5-20251101'), m2.join(' -> '));
+      assert('备用模型保持 Responses 路径', mockX.state.requests.slice(before2).every((x) => x.path === '/v1/responses'), '');
 
-      // 3) 启动日志把"被忽略的跨协议备用模型"说清楚，别让人以为降级还在
+      // 3) 不凭模型名称推断其接口支持或发出拒绝信息。
       const logsX = gwX.out();
-      assert('启动时提示 anthropicFallback 里的 gpt 被忽略', /anthropicFallback 里的 gpt 模型会被忽略/.test(logsX), '');
-      assert('启动时提示 fallback 里的 claude 被忽略', /model\.fallback 里的 claude 模型会被忽略/.test(logsX), '');
+      assert('不按 gpt 前缀拒绝 Anthropic 候选', !/anthropicFallback 里的 gpt 模型会被忽略/.test(logsX), '');
+      assert('不按 claude 前缀拒绝 OpenAI 候选', !/model\.fallback 里的 claude 模型会被忽略/.test(logsX), '');
     } finally {
       gwX.child.kill();
       await mockX.close();
@@ -1223,7 +1223,7 @@ async function main() {
     const mockK = await startMock(0);
     const gwK = await startGateway(
       {
-        upstream: { apiKeys: ['sk-bad-key', 'sk-good-key'], keyCooldownMs: 5000 },
+        upstream: { apiKeys: ['sk-bad-key', 'sk-good-key'] },
         retry: { baseDelayMs: 40, maxDelayMs: 120, maxAttempts: 4, channelMaxAttempts: 2 },
         model: { anthropicDefault: 'claude-fable-5-2', anthropicFallback: [] },
         timeout: { firstEventMs: 2000, idleMs: 8000 },
@@ -1249,7 +1249,7 @@ async function main() {
       const stK = await (await fetch(`${gwK.base}/__gateway/stats`)).json();
       assert('统计里记录了换 key', stK.keySwitches >= 1, `keySwitches=${stK.keySwitches}`);
       assert('stats 暴露了 key 池状态', Array.isArray(stK.keys) && stK.keys.length === 2, JSON.stringify(stK.keys));
-      assert('被限流的 key 已进入冷却', !!(stK.keys && stK.keys[0] && stK.keys[0].cooling > 0), JSON.stringify(stK.keys[0]));
+      assert('上游未指定等待时间，key 可立即再用', stK.keys[0].cooling === 0, JSON.stringify(stK.keys[0]));
     } finally {
       gwK.child.kill();
       await mockK.close();
@@ -1270,7 +1270,7 @@ async function main() {
     const mockN = await startMock(0);
     const gwN = await startGateway(
       {
-        upstream: { apiKeys: ['sk-a-key', 'sk-b-key'], keyCooldownMs: 60000, keyMaxCooldownMs: 600000 },
+        upstream: { apiKeys: ['sk-a-key', 'sk-b-key'] },
         retry: { baseDelayMs: 40, maxDelayMs: 120, maxAttempts: 6, channelMaxAttempts: 2 },
         model: { anthropicDefault: 'claude-fable-5-2', anthropicFallback: [] },
         timeout: { firstEventMs: 2000, idleMs: 8000 },

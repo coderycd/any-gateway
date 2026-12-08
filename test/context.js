@@ -404,13 +404,14 @@ test('Claude unavailable responses preserve the actual route across retries and 
     gw.state.failure = true;
     const response = await gw.post();
     assert.equal(response.status, 429);
-    const error = JSON.parse(response.text).error;
+    const envelope = JSON.parse(response.text);
+    const error = envelope.error;
     assert.match(error.message, /^Service Unavailable(?:\n|$)/);
     if (i === 0) assert.equal(error.message, 'Service Unavailable');
     else {
-      assert.equal(error.gateway.upstreamFailureCount, i + 1);
-      assert.equal(error.gateway.lastUpstreamHttpStatus, 429);
-      assert.equal(error.gateway.lastUpstreamError, 'Service Unavailable');
+      assert.equal(envelope.gateway.upstreamFailureCount, i + 1);
+      assert.equal(envelope.gateway.lastUpstreamHttpStatus, 429);
+      assert.equal(envelope.gateway.lastUpstreamError, 'Service Unavailable');
     }
   }
   assert.ok(gw.requests.every((req) => anthropicSessionId(req.body) === 'original'));
@@ -432,10 +433,12 @@ test('Nov 22: pause only the unchanged large conversation after three unavailabl
     assert.equal(response.status, 429);
     assert.equal(response.headers.get('x-should-retry'), post < 3 ? null : 'false');
     if (post < 3) continue;
-    const { message, gateway } = JSON.parse(response.text).error;
-    assert.match(message, /Service Unavailable/);
-    assert.match(message, /367642 tokens/);
-    assert.match(message, /\/compact/);
+    const envelope = JSON.parse(response.text);
+    const { message } = envelope.error;
+    const gateway = envelope.gateway;
+    assert.equal(message, 'Service Unavailable');
+    assert.equal(gateway.previousContextTokens, 367642);
+    assert.equal(gateway.protectionOrigin, 'gateway-config');
     assert.equal(gateway.upstreamFailureCount, 3);
     assert.equal(gateway.unavailablePosts, 3);
     assert.equal(gateway.lastUpstreamHttpStatus, 429);
