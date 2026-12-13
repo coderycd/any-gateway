@@ -16,6 +16,7 @@
   },
   "gemini": {
     "antigravityStreamViaGenerate": false,
+    "streamHeartbeatDelayMs": 15000,
     "heartbeatMs": 15000,
     "timeoutMs": 600000
   },
@@ -77,7 +78,7 @@
     "clientGraceMs": 1000
   },
   "compact": {
-    "stripEncryptedOn400": true,
+    "stripEncryptedOn400": false,
     "onlyCompaction": true,
     "maxStripRetries": 1,
     "stripHistoryThinking": false,
@@ -109,5 +110,10 @@
   "reasoning": {
     "log": true,
     "warnOnDowngrade": true
+  },
+  "http": {
+    "keepAlive": true,
+    "maxSockets": 32,
+    "keepAliveDrainMs": 1500
   }
 }

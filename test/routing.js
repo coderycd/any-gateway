@@ -13,6 +13,10 @@ test('Gemini JSON bridge is explicit, client-scoped and preserves deployment/que
   const cfg = { gemini: { antigravityStreamViaGenerate: true } };
   const path = '/v1beta/models/gemini-example:streamGenerateContent';
   assert.equal(G.shouldBridge(cfg, 'antigravity', 'POST', path), true);
+  assert.equal(G.shouldKeepaliveStream({ gemini: { streamHeartbeatDelayMs: 15000 } }, 'antigravity', 'POST', path), true);
+  assert.equal(G.shouldKeepaliveStream({ gemini: { antigravityStreamViaGenerate: true, streamHeartbeatDelayMs: 15000 } }, 'antigravity', 'POST', path), false);
+  assert.equal(G.shouldKeepaliveStream({ gemini: { streamHeartbeatDelayMs: 0 } }, 'antigravity', 'POST', path), false);
+  assert.equal(G.shouldKeepaliveStream({ gemini: { streamHeartbeatDelayMs: 15000 } }, '', 'POST', path), false);
   assert.equal(G.shouldBridge({}, 'antigravity', 'POST', path), false);
   assert.equal(G.shouldBridge(cfg, '', 'POST', path), false);
   assert.equal(G.shouldBridge(cfg, 'antigravity', 'GET', path), false);

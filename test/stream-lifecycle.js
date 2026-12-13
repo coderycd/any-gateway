@@ -230,16 +230,36 @@ test('gateway returns complete streamed and assembled responses while upstream l
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.write(start);
     setTimeout(() => res.write(message().slice(start.length)), 20);
-  });
+  }, { http: { keepAliveDrainMs: 25 } });
   const json = await f.post();
   assert.equal(json.status, 200);
   assert.equal((await json.json()).content[0].text, 'ok');
   const stream = await f.post({ stream: true });
   assert.match(await stream.text(), /message_stop/);
-  await delay(50);
+  for (let i = 0; i < 40 && f.closed() < 2; i++) await delay(10);
   assert.equal(f.closed(), 2);
   assert.match(f.output(), /firstContentMs=/);
   assert.match(f.output(), /terminalToFinishMs=/);
+});
+
+test('streams whose chunked EOF arrives in a follow-up packet still reuse the keep-alive connection', async (t) => {
+  const f = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(start);
+    setTimeout(() => {
+      res.write(message().slice(start.length));
+      // Simulate real TLS/CDN behavior: HTTP chunk terminator (0\r\n\r\n) arrives in the next packet.
+      setTimeout(() => res.end(), 25);
+    }, 10);
+  }, { http: { keepAliveDrainMs: 500 } });
+  for (const stream of [true, true, false, true]) {
+    const response = await f.post({ stream });
+    assert.equal(response.status, 200);
+    await response.text();
+    await delay(60);
+  }
+  assert.equal(f.requests(), 4);
+  assert.equal(f.connections(), 1, 'delayed HTTP EOF must drain cleanly and return the socket to keep-alive');
 });
 
 test('disabled idle timeout keeps an established SSE stream open beyond prefill and request budgets', async (t) => {

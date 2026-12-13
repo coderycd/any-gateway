@@ -33,6 +33,26 @@ test('limits use exact model IDs and response identity, never model names or out
   assert.deepEqual(new ModelContextCatalog(null).snapshot(), []);
 });
 
+test('Gemini model lists ingest inputTokenLimit without wiping OpenAI limits or using outputTokenLimit', () => {
+  const catalog = new ModelContextCatalog();
+  catalog.ingest({ data: [{ id: 'gpt-example', context_window: 256000 }] });
+  catalog.ingest({ models: [
+    { name: 'models/gemini-4-neon', inputTokenLimit: 1048576, outputTokenLimit: 65536 },
+    { name: 'gemini-bare', input_token_limit: 524288 },
+    { name: 'models/gemini-output-only', outputTokenLimit: 65536 },
+  ] });
+  assert.equal(catalog.resolve('gpt-example').contextWindow, 256000);
+  assert.equal(catalog.resolve('gemini-4-neon').contextWindow, 1048576);
+  assert.equal(catalog.resolve('gemini-4-neon').contextWindowSource, 'upstream-models');
+  assert.equal(catalog.resolve('gemini-bare').contextWindow, 524288);
+  assert.equal(catalog.resolve('gemini-output-only').contextWindow, 0);
+  assert.equal(catalog.snapshot().length, 3);
+  // Refreshing Gemini models replaces only Gemini entries, keeping OpenAI intact.
+  catalog.ingest({ models: [{ name: 'models/gemini-4-neon' }] });
+  assert.equal(catalog.resolve('gemini-4-neon').contextWindow, 0);
+  assert.equal(catalog.resolve('gpt-example').contextWindow, 256000);
+});
+
 test('real log usage is quiet at 34.6% of 1M and warns near a confirmed 200K limit', () => {
   const actual = { ctxTokens: 345526, ctxSource: 'upstream', contextWindow: 1000000,
     bodyBytes: 1295974, messages: 265, bd: { thinkingChars: 406000, toolResultChars: 347000 } };

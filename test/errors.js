@@ -47,3 +47,15 @@ test('numeric API errors in HTTP 200 are distinguished from local protocol adapt
   assert.equal(adapted.status, 429);
   assert.equal(adapted.statusOrigin, 'gateway-protocol-adaptation');
 });
+
+test('session_concurrency_limit is classified separately from channel aggregates', () => {
+  const concurrent = classifyFailure({ kind: 'status', status: 429,
+    errorText: '{"error":{"code":"session_concurrency_limit","type":"new_api_error","message":"Channel concurrent session limit reached"}}' });
+  assert.equal(concurrent.rateLimited, true);
+  assert.equal(concurrent.sessionConcurrencyLimit, true);
+  assert.equal(concurrent.tokenRateLimited, false);
+  const aggregate = classifyFailure({ kind: 'status', status: 429,
+    errorText: '{"error":{"code":"get_channel_failed","type":"new_api_error","message":"Channel concurrent session limit reached"}}' });
+  assert.equal(aggregate.channelAggregate, true);
+  assert.equal(aggregate.sessionConcurrencyLimit, false);
+});

@@ -26,7 +26,7 @@ const { SessionStore, short } = require('./lib/session');
 const T = require('./lib/transform');
 const A = require('./lib/assemble');
 const { createKeyPools } = require('./lib/keys');
-const { attempt, buildHeaders, channelInfo } = require('./lib/upstream');
+const { attempt, buildHeaders, channelInfo, releaseUpstream } = require('./lib/upstream');
 const { classifyFailure, rateLimitInfo } = require('./lib/errors');
 const { ModelContextCatalog, anthropicSessionId } = require('./lib/context');
 const { clientTimeoutMs, requestDeadline, RequestBudgetStore } = require('./lib/request-budget');
@@ -216,6 +216,9 @@ function waitForRetry(ms, res) {
 
 function shouldRetry(out) {
   if (out.permanentError) return false;
+  // An explicit missing-model response cannot be repaired by replaying the
+  // same model/key. Return its real HTTP status; later requests remain allowed.
+  if (out.modelNotFound) return false;
   if (['stream-error', 'json-error', 'stream-ended'].includes(out.kind) && !cfg.retry.retryOnStreamError) return false;
   if (isRateLimit(out)) return cfg.retry.statuses.includes(429);
   switch (out.kind) {
@@ -520,6 +523,7 @@ async function proxy(req, res, url) {
   const client = R.clientKind(req.headers);
   const sessionTransport = isAnth || (!isGemini && client !== 'antigravity');
   const geminiBridge = G.shouldBridge(cfg, client, req.method, url.pathname);
+  const geminiStreamKeepalive = G.shouldKeepaliveStream(cfg, client, req.method, url.pathname);
   if (geminiBridge) target = G.generateTarget(target);
   const keyProtocol = keyPools.routeForClient(client, R.keyProtocol(url.pathname, req.headers, isAnth, cfg.upstream.keyRouting));
   const keys = keyPools.forProtocol(keyProtocol);
@@ -529,7 +533,7 @@ async function proxy(req, res, url) {
   if (isGemini && keys.size) target.searchParams.delete('key');
 
   let bodyBuf = await readBody(req);
-  const originalBodyHash = crypto.createHash('sha256').update(bodyBuf).digest('hex');
+  const originalBodyBuf = bodyBuf;
   let json = T.parseJSON(bodyBuf);
   if (keyPools.isolated && !keys.size) {
     stats.total++;
@@ -550,7 +554,14 @@ async function proxy(req, res, url) {
     if (String(json.model || '') !== requestedModel) bodyBuf = Buffer.from(JSON.stringify(json));
   }
   // 原生模型只从路径读取用于诊断和重试统计；这里不按 OpenAI 别名或强制模型改写 URL。
-  const nativeModel = isGemini ? (/\/models\/([^/:]+)(?::|\/|$)/.exec(url.pathname) || [])[1] : '';
+  const nativeModel = isGemini ? R.geminiModel(url.pathname) : '';
+  const upstreamRequestedModel = isGemini ? R.geminiModel(target.pathname) : '';
+  const modelRoute = nativeModel ? {
+    clientModel: nativeModel, upstreamRequestedModel, requestModelSource: 'client-url',
+    modelRewritten: upstreamRequestedModel !== nativeModel, clientPath: url.pathname,
+    bodyModel: requestedModel || undefined,
+    contents: Array.isArray(json?.contents) ? json.contents.length : undefined,
+  } : {};
   const modelName0 = nativeModel || (json && json.model ? String(json.model) : '');
   let modelName = modelName0;
 
@@ -675,7 +686,7 @@ async function proxy(req, res, url) {
   const fingerprint = isAnth && clientSession ? requestBudgets.fingerprint([
     callerKeyId, clientSession, req.method, req.url, requestKind,
     req.headers['anthropic-version'] || '', req.headers['anthropic-beta'] || '',
-  ], originalBodyHash) : null;
+  ], crypto.createHash('sha256').update(originalBodyBuf).digest('hex')) : null;
   const budgetEntry = requestBudgets.acquire(fingerprint);
   const bigBodyBytes = cfg.retry.bigBodyBytes || 1000000;
   const deadlineAt = Math.min(clientDeadline, auxiliaryDeadline, budgetEntry ? budgetEntry.deadlineAt : Infinity,
@@ -701,12 +712,13 @@ async function proxy(req, res, url) {
   if (isAnth && json && sessionId !== clientSession) {
     if (T.rotateAnthropicSession(json, sessionId)) bodyBuf = Buffer.from(JSON.stringify(json));
   }
-  if (preserveRoute && binding && sessionId !== clientSession && cfg.retry.rotatePromptCacheKey && json) {
-    if (T.rotateSessionInBody(json, sessionId)) bodyBuf = Buffer.from(JSON.stringify(json));
+  if (sessionTransport && !isAnth && sessionId !== clientSession && cfg.retry.rotatePromptCacheKey && json) {
+    if (T.rotateSessionInBody(json, sessionId, clientSession)) bodyBuf = Buffer.from(JSON.stringify(json));
   }
   const clientConversationId = req.headers['conversation_id'];
 
   const logFields = Object.assign({}, summary, {
+    ...modelRoute,
     ...policy.fields(),
     clientRetryCount: policy.clientRetryCount,
     clientTimeoutMs: clientTimeout ?? undefined,
@@ -717,7 +729,7 @@ async function proxy(req, res, url) {
     proto: isAnth ? 'anthropic' : undefined,
     session: short(sessionId),
     encryptedItems: historyState.encryptedItems || undefined,
-    affinity: preserveRoute ? (replacementRoute ? 'replacement-unconfirmed' : binding ? 'confirmed' : 'original-unconfirmed') : undefined,
+    affinity: preserveRoute ? (replacementRoute ? 'replacement-unconfirmed' : binding ? 'last-accepted' : 'original-unconfirmed') : undefined,
     maxOutputTokens: json && json.max_output_tokens !== undefined ? json.max_output_tokens : undefined,
     clientSession: clientSession && clientSession !== sessionId ? short(clientSession) : undefined,
     compact: isCompact || undefined,
@@ -953,8 +965,35 @@ async function proxy(req, res, url) {
       Math.max(0, Number(cfg.retry.anthropicMinAttemptMs) || 0), cfg.timeout.anthropicFirstEventMs, windowMs);
   };
 
+  let keepaliveTimer = null;
+  const cancelKeepaliveTimer = () => {
+    if (keepaliveTimer) {
+      clearTimeout(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+  };
+  res.once('close', cancelKeepaliveTimer);
+  if (geminiStreamKeepalive && !geminiStreams.has(res)) {
+    const delayMs = cfg.gemini.streamHeartbeatDelayMs;
+    keepaliveTimer = setTimeout(() => {
+      keepaliveTimer = null;
+      if (res.headersSent || res.destroyed || res.writableEnded || geminiStreams.has(res)) return;
+      const bridge = new G.GeminiSSEBridge(res, cfg.gemini.heartbeatMs, 'stream-keepalive');
+      if (!bridge.start()) return;
+      geminiStreams.set(res, bridge);
+      log.info(id, 'Gemini 原生流首字较慢，已启动 SSE 心跳保活', {
+        ...modelRoute,
+        upstreamPath: target.pathname,
+        delayMs,
+        heartbeatMs: cfg.gemini.heartbeatMs,
+      });
+    }, delayMs);
+    keepaliveTimer.unref();
+  }
+
   // 用 for 而不是 while：剥离加密块的重试也会消耗一次尝试，
   // 用 for 可以保证次数用尽后一定落到循环外的兜底分支。
+  try {
   for (let attemptNo = 1; attemptNo <= maxAttempts; attemptNo++) {
     // The client can leave during backoff, when attempt() has no close listener.
     if (res.destroyed || res.writableEnded) {
@@ -1012,11 +1051,12 @@ async function proxy(req, res, url) {
 
     // 重试前换会话（切号）
     if (attempts > 1 && rotated) {
+      const previousSessionId = sessionId;
       sessionId = sessions.candidate();
       if (json && !isGemini) {
         const changed = isAnth
           ? T.rotateAnthropicSession(json, sessionId)
-          : cfg.retry.rotatePromptCacheKey && !!T.rotateSessionInBody(json, sessionId);
+          : cfg.retry.rotatePromptCacheKey && T.rotateSessionInBody(json, sessionId, previousSessionId);
         if (changed) bodyBuf = Buffer.from(JSON.stringify(json));
       }
       log.info(id, '已切换上游会话', { session: short(sessionId), reason: rotateReason });
@@ -1048,8 +1088,14 @@ async function proxy(req, res, url) {
       overrides['conversation_id'] = null;
       overrides['x-codex-turn-state'] = null;
     } else if (!isGemini && client !== 'antigravity') {
-      if (sessionId) overrides['session_id'] = sessionId;
-      if (clientConversationId && sessionId) overrides['conversation_id'] = sessionId;
+      const sessionHeaders = ['session_id', 'session-id', 'x-session-id'];
+      const hasSessionHeader = sessionHeaders.some((name) => req.headers[name]);
+      if (!hasSessionHeader && !clientConversationId && sessionId) overrides['session_id'] = sessionId;
+      if (sessionId !== clientSession) {
+        for (const name of [...sessionHeaders, 'conversation_id', 'thread-id']) {
+          if (req.headers[name] === clientSession) overrides[name] = sessionId;
+        }
+      }
       if (!preserveRoute && attempts > 1 && rotateReason && cfg.retry.dropTurnStateOnRotate) {
         overrides['x-codex-turn-state'] = null;
       }
@@ -1114,6 +1160,7 @@ async function proxy(req, res, url) {
       out.transport.transportPhase = 'collecting-stream';
       const asm = await A.collectAnthropicMessage(out.upstreamRes, out.prefix, modelName, {
         clientRes: res, idleMs: cfg.timeout.idleMs,
+        keepAliveDrainMs: cfg.http.keepAliveDrainMs,
         deadlineAt: Math.min(deadlineAt, startedAt + (cfg.timeout.collectMs || 600000)),
       });
       out.elapsedMs = Math.max(0, Date.now() - sentAt);
@@ -1145,6 +1192,7 @@ async function proxy(req, res, url) {
       out.errorText = JSON.stringify(out.json).slice(0, 4000);
     }
     if (out.action === 'fail') {
+      out.modelRoute = modelRoute;
       out.modelKey = mkey(modelName);
       out.keyProtocol = keyProtocol;
       out.keyId = keyEntry ? keyEntry.id : callerKeyId;
@@ -1161,11 +1209,13 @@ async function proxy(req, res, url) {
       if (out.modelNotFound) {
         out.routingHint = '上游报告了模型/渠道错误；可用范围、权限和所需请求头需由上游确认。';
         log.warn(id, '本次上游返回模型/渠道错误', {
+          ...modelRoute,
           model: modelName, keyPool: keyProtocol, key: keyEntry?.label,
           client: client || 'unknown', upstreamPath: target.pathname, hint: out.routingHint,
         });
       }
       out.rateLimited = failure.rateLimited;
+      out.sessionConcurrencyLimit = failure.sessionConcurrencyLimit;
       out.tokenRateLimited = failure.tokenRateLimited;
       out.quotaRegion = failure.region;
       out.rateLimitInfo = failure.limits;
@@ -1183,11 +1233,20 @@ async function proxy(req, res, url) {
     }
 
     const responseContext = { id, attempts, attemptLog, startedAt, summary, sessionId, clientSession,
-      isAnth, isCompact, adviceKey, requestKind, usageKey: usageKeyFor(modelName),
+      modelRoute,
+      isAnth, isGemini, isCompact, adviceKey, requestKind, usageKey: usageKeyFor(modelName),
       hasConversation: !!adviceSession, forwardedModel: modelName, bodyBytes: bodyBuf.length };
 
     // ---- 成功且是流式：开始向客户端推流
     if (out.action === 'ready') {
+      cancelKeepaliveTimer();
+      const keepaliveBridge = geminiStreams.get(res);
+      let keepaliveHeartbeats;
+      if (keepaliveBridge) {
+        keepaliveHeartbeats = keepaliveBridge.heartbeats;
+        keepaliveBridge.handoff();
+        geminiStreams.delete(res);
+      }
       if (isAnth && adviceSession) retryLatency.observe(usageKeyFor(modelName), out.ttftMs);
       breakerRecordOk();
       modelCooldown.success(mkey(modelName), cooldownToken);
@@ -1203,6 +1262,7 @@ async function proxy(req, res, url) {
       const usageFields = observeUsage(responseContext, out.monitor.summary(), out.ttftMs);
       // 首字到达就打一行：客户端"卡住"时能立刻分清是还在排队，还是已经在吐内容
       log.info(id, '首个有效事件到达，开始推流', {
+        ...modelRoute,
         ...out.transport,
         gatewayPrepareMs: sentAt - startedAt,
         ttft: out.ttftMs != null ? `${(out.ttftMs / 1000).toFixed(2)}s` : '-',
@@ -1212,6 +1272,7 @@ async function proxy(req, res, url) {
         think: summary.think,
         key: keyEntry ? keyEntry.label : undefined,
         firstMeaningful: out.monitor && out.monitor.firstMeaningfulType,
+        keepaliveHeartbeats,
         upstreamHeadersMs: out.upstreamHeadersMs,
         afterHeadersMs: out.ttftMs != null && out.upstreamHeadersMs != null ? Math.max(0, out.ttftMs - out.upstreamHeadersMs) : undefined,
         ...out.rateLimitInfo,
@@ -1224,6 +1285,7 @@ async function proxy(req, res, url) {
 
     // ---- 非流式完整响应
     if (out.action === 'response') {
+      cancelKeepaliveTimer();
       if (isAnth && adviceSession) retryLatency.observe(usageKeyFor(modelName), out.ttftMs);
       stats.total++;
       stats.ok++;
@@ -1236,8 +1298,15 @@ async function proxy(req, res, url) {
         log.warn(id, '本次请求由备用模型完成', { requested: modelName0, actual: modelName, attempts });
       }
       attemptLog.push({ n: attempts, status: out.status, ok: true });
-      if (geminiBridge) {
+      if (geminiBridge || (geminiStreams.has(res) && out.json)) {
         finishGemini(res, out, { ...responseContext, dumpReq });
+        return;
+      }
+      if (geminiStreams.has(res)) {
+        const bridge = geminiStreams.get(res);
+        bridge.fail(502, 'Gemini 上游返回非 JSON 响应，无法写入已开启的 SSE 流', {
+          errorOrigin: 'upstream', upstreamHttpStatus: out.status || 200, statusOrigin: 'gateway-protocol-adaptation',
+        });
         return;
       }
       if (req.method === 'GET' && /\/models\/?$/.test(url.pathname)) {
@@ -1342,9 +1411,14 @@ async function proxy(req, res, url) {
         }
         log.warn(id, '400 看起来是加密块问题，但请求里没有可剥离的加密块', { compact: isCompact });
       } else {
-        // The same model ID can still route to another account/organization.
-        // The error alone cannot prove a model change or recover the origin.
-        log.error(id, '加密推理块验证失败：可能是上游账号、组织或路由发生改变，同名模型也可能无法解密', {
+        // Preserve the upstream rejection without guessing its cause or
+        // deleting opaque history to manufacture a successful response.
+        log.warn(id, isAnth ? '上游拒绝 thinking 块，保留原请求并返回上游错误'
+          : '上游拒绝加密历史，保留原请求并返回上游错误', {
+          errorOrigin: 'upstream',
+          upstreamHttpStatus: out.upstreamHttpStatus,
+          upstreamErrorCode: out.upstreamError?.code,
+          statusOrigin: out.statusOrigin,
           model: modelName,
           requested: modelName0,
           key: keyEntry ? keyEntry.label : undefined,
@@ -1357,7 +1431,7 @@ async function proxy(req, res, url) {
             : cfg.compact.onlyCompaction && !isCompact
               ? 'compact.onlyCompaction=true，只在压缩请求上自动剥离'
               : '已剥离过一次，仍被拒',
-          do: '恢复产生这些推理块的原 key/会话路由，或在原路由压缩/导出上下文后新建会话',
+          hint: '错误原因以上游诊断为准；网关无法验证或重新生成客户端历史中的加密内容',
         });
       }
     }
@@ -1406,14 +1480,17 @@ async function proxy(req, res, url) {
           : '本次上游未能提供服务；不能据此确定配额耗尽或所有渠道掉线',
       });
     }
-    if (attempts >= maxAttempts || netExhausted || zombieExhausted || channelExhausted || rateExhausted || timeExhausted || keysExhausted || !shouldRetry(out) || breakerOpen()) {
+    const retryable = shouldRetry(out);
+    if (attempts >= maxAttempts || netExhausted || zombieExhausted || channelExhausted || rateExhausted || timeExhausted || keysExhausted || !retryable || breakerOpen()) {
       log.warn(id, '停止重试，向客户端返回本次失败', {
         ...retryBudget.fields(), ...failureFields(out),
-        reason: timeExhausted ? (Date.now() >= deadlineAt ? '请求总等待预算已用尽' : '内部重试预算已用尽')
+        reason: out.noRetry ? '请求总等待预算已用尽'
+          : !retryable ? '本次错误不重试'
+          : timeExhausted ? (Date.now() >= deadlineAt ? '请求总等待预算已用尽' : '内部重试预算已用尽')
           : netExhausted ? '网络故障尝试次数已用尽' : zombieExhausted ? '首事件超时尝试次数已用尽'
           : keysExhausted ? '可用 key 已用尽' : rateExhausted ? '限流尝试次数已用尽'
           : attempts >= maxAttempts ? '尝试次数已用尽' : channelExhausted ? '渠道尝试次数已用尽'
-          : breakerOpen() ? '网络熔断已开启' : '本次错误不重试',
+          : '网络熔断已开启',
         attempts,
         errorStatus: out.errorStatus,
       });
@@ -1423,11 +1500,14 @@ async function proxy(req, res, url) {
       return;
     }
 
-    const delay = Math.max(
-      channelFail && !keepUnavailableRoute && !preserveRoute && out.retryAfterMs == null
-        ? Math.min(backoffMs(attempts), cfg.retry.channelDelayMs || 400)
-        : backoffMs(attempts, out.retryAfterMs),
-      keyCoolingLeft());
+    const baseBackoff = channelFail && !keepUnavailableRoute && !preserveRoute && out.retryAfterMs == null
+      ? Math.min(backoffMs(attempts), cfg.retry.channelDelayMs || 400)
+      : backoffMs(attempts, out.retryAfterMs);
+    // 渠道并发会话上限时略拉长退避，等待并行请求释放槽位（受 maxDelayMs 与 Retry-After 约束）
+    const concurrencyFloor = out.sessionConcurrencyLimit && out.retryAfterMs == null
+      ? Math.min(cfg.retry.maxDelayMs, Math.round(cfg.retry.baseDelayMs * 3))
+      : 0;
+    const delay = Math.max(baseBackoff, concurrencyFloor, keyCoolingLeft());
     if (Date.now() + delay + minimumRetryMsFor(modelName) >= deadlineAt) {
       log.warn(id, '请求剩余时间不足以完成等待和重试，返回本次失败', {
         ...retryBudget.fields(), ...failureFields(out), waitMs: delay, minimumMs: minimumRetryMsFor(modelName), attempts,
@@ -1524,7 +1604,11 @@ async function proxy(req, res, url) {
 
     // 只有"换号可能有用"的失败才换会话；纯网络/TLS 故障换号没用，只会拖慢。
     // Claude 大上下文换号 = 缓存全失效、重新 prefill，只会更慢，所以僵尸不换号。
-    const rotateUseful = rateLimited || (out.kind === 'stream-timeout' && !isAnth);
+    // 同 key 遇到 session_concurrency_limit 时不新开会话槽位，等待原并行请求释放即可。
+    const willSwitchKey = !preserveRoute && !keepUnavailableRoute && keys.rotatable &&
+      !!keyEntry && keys.entries[keys.cursor]?.id !== keyEntry.id;
+    const rotateUseful = (rateLimited && !(out.sessionConcurrencyLimit && !willSwitchKey)) ||
+      (out.kind === 'stream-timeout' && !isAnth);
     rotated =
       sessionTransport && !preserveRoute && !keepUnavailableRoute && cfg.retry.rotateSession && (rotateUseful || (out.kind === 'network' && cfg.retry.rotateOnNetworkError));
     rotateReason = channelFail ? 'channel' : out.kind === 'stream-timeout' ? 'zombie' : out.kind;
@@ -1553,10 +1637,15 @@ async function proxy(req, res, url) {
     lastFail || { kind: 'exhausted', status: 502, errorText: '重试次数已用尽' },
     { id, attempts, attemptLog, startedAt, summary, sessionId, clientSession, dumpReq, isAnth }
   );
+  } finally {
+    cancelKeepaliveTimer();
+    res.removeListener('close', cancelKeepaliveTimer);
+  }
 }
 
 function failureFields(out) {
   return {
+    ...out.modelRoute,
     ...out.transport,
     failureFromPreviousRequest: out.failureFromPreviousRequest || undefined,
     errorOrigin: out.errorOrigin || (out.kind === 'network' ? 'transport' : 'upstream'),
@@ -1634,9 +1723,11 @@ function pipeStream(res, out, ctx) {
   };
   const resume = () => up.resume();
   res.on('drain', resume);
-  res.writeHead(out.status || 200, respHeaders(out.headers));
+  if (!res.headersSent) res.writeHead(out.status || 200, respHeaders(out.headers));
   for (const chunk of out.prefix || []) forward(chunk);
   let idleTimer = null;
+  let postTerminalTimer = null;
+  let postTerminalFired = false;
   let finished = false;
   // 已经开始向客户端推字节之后，上游才报的错（例如 japaneast 的 token 限额）
   let midStreamError = null;
@@ -1668,6 +1759,14 @@ function pipeStream(res, out, ctx) {
             },
           })}\n\n`
         );
+      } else if (ctx.isGemini) {
+        res.write(
+          `data: ${JSON.stringify(G.errorPayload(502, detail, {
+            errorOrigin: 'upstream',
+            upstreamHttpStatus: out.status || 200,
+            statusOrigin: 'gateway-protocol-adaptation',
+          }))}\n\n`
+        );
       } else {
         res.write(`data: ${JSON.stringify({ error: { type: 'stream_truncated', message: detail } })}\n\n`);
       }
@@ -1682,6 +1781,7 @@ function pipeStream(res, out, ctx) {
     const streamEndReason = reason;
     finished = true;
     if (idleTimer) clearTimeout(idleTimer);
+    if (postTerminalTimer) clearTimeout(postTerminalTimer);
     if (errorGraceTimer) clearTimeout(errorGraceTimer);
     const s = monitor.summary();
     const dur = Date.now() - ctx.startedAt;
@@ -1772,6 +1872,7 @@ function pipeStream(res, out, ctx) {
     }
     const usageFields = observeUsage(ctx, s, out.ttftMs);
     log.info(ctx.id, `← 流结束 ${reason}`, Object.assign({}, s, {
+      ...ctx.modelRoute,
       ...out.transport,
       transportPhase: reason === 'client-closed' ? 'client-closed'
         : truncated || monitor.error ? 'stream-failed' : 'completed',
@@ -1789,6 +1890,7 @@ function pipeStream(res, out, ctx) {
     }));
     checkReasoning(ctx.id, ctx.summary.effort, s.effort, s.reasoningTokens);
     record({
+      ...ctx.modelRoute,
       id: ctx.id,
       at: new Date().toISOString(),
       path: ctx.summary.path,
@@ -1807,6 +1909,10 @@ function pipeStream(res, out, ctx) {
     });
 
     res.removeListener('drain', resume);
+    res.removeListener('close', onResClose);
+    up.removeListener('data', onUpData);
+    up.removeListener('end', onUpEnd);
+    up.removeListener('error', onUpError);
     const tail = alias.finish();
     if (tail.length && !res.destroyed && !res.writableEnded) res.write(tail);
     // 收尾：断流要明确告诉客户端这轮失败了，否则半截内容会被当成完整回答
@@ -1818,8 +1924,11 @@ function pipeStream(res, out, ctx) {
     } else if (!res.writableEnded) {
       res.end();
     }
-    if (reason === 'completed' && up.complete) up.resume();
-    else up.destroy();
+    if (reason === 'completed') {
+      releaseUpstream(up, postTerminalFired ? 0 : cfg.http.keepAliveDrainMs);
+    } else {
+      up.destroy();
+    }
   };
 
   const onIdle = () => {
@@ -1834,16 +1943,29 @@ function pipeStream(res, out, ctx) {
     // 0 disables the idle limit, consistent with response collection/body reads.
     if (cfg.timeout.idleMs > 0) idleTimer = setTimeout(onIdle, cfg.timeout.idleMs);
   };
+  const armPostTerminal = () => {
+    if (postTerminalTimer || finished) return;
+    const waitMs = cfg.http.keepAliveDrainMs > 0 ? cfg.http.keepAliveDrainMs : 1500;
+    postTerminalTimer = setTimeout(() => {
+      postTerminalTimer = null;
+      postTerminalFired = true;
+      finish('completed');
+    }, waitMs);
+    postTerminalTimer.unref();
+  };
   arm();
 
-  up.on('data', (chunk) => {
+  const onUpData = (chunk) => {
     if (finished) return;
     forward(chunk);
     lastUpstreamDataAt = Date.now();
     monitor.feed(chunk); // 前缀已解析过，这里继续喂后续数据，用于统计
     arm();
-    if (monitor.terminalType) {
+    if (monitor.done) {
       queueMicrotask(() => finish('completed'));
+    } else if (monitor.terminalType) {
+      // 例如 Gemini finishReason 后可能还有后续 usageMetadata 块，等待自然 EOF 或短暂宽限
+      armPostTerminal();
     }
     // 已经开始推流之后上游才报错（例如 japaneast 的 token 限额）：
     // 这时内容已经发了一半，整包重试会让客户端看到重复内容，只能把这轮判为失败。
@@ -1863,31 +1985,40 @@ function pipeStream(res, out, ctx) {
         finish('upstream-error-event');
       }, 2000);
     }
-  });
+  };
 
   // 在响应结束前标记断流。
-  up.on('end', () => finish(monitor.terminalType ? 'completed' : 'upstream-ended'));
-  up.on('error', (err) => {
+  const onUpEnd = () => finish(monitor.terminalType ? 'completed' : 'upstream-ended');
+  const onUpError = (err) => {
     transportError = { message: err.message, code: err.code };
     if (finished) return;
     log.error(ctx.id, '上游流异常', { err: err.message, code: err.code });
     finish('upstream-error');
-  });
-  res.on('close', () => {
+  };
+  const onResClose = () => {
     if (!finished) {
       up.destroy();
       finish('client-closed');
     }
-  });
+  };
+  up.on('data', onUpData);
+  up.on('end', onUpEnd);
+  up.on('error', onUpError);
+  res.on('close', onResClose);
   // The complete message can already be in the buffered prefix.
-  if (monitor.terminalType) finish('completed');
+  if (monitor.done) finish('completed');
+  else if (up.readableEnded) finish(monitor.terminalType ? 'completed' : 'upstream-ended');
   else if (res.destroyed || res.writableEnded) finish('client-closed');
-  else if (!res.writableNeedDrain) up.resume();
+  else {
+    if (monitor.terminalType) armPostTerminal();
+    if (!res.writableNeedDrain) up.resume();
+  }
 }
 
 function finishGemini(res, out, ctx) {
   requestBudgets.success(requestPolicies.get(res)?.entry);
   const bridge = geminiStreams.get(res);
+  geminiStreams.delete(res);
   const json = JSON.parse(publicBytes(out.body).toString('utf8'));
   const monitor = new SSEMonitor();
   monitor.feed(Buffer.from(`data: ${JSON.stringify(json)}\n\n`));
@@ -1895,13 +2026,13 @@ function finishGemini(res, out, ctx) {
   const usage = monitor.summary();
   const usageFields = observeUsage(ctx, usage, ttftMs);
   log.info(ctx.id, '← Gemini 上游 JSON 已转为原生 SSE', {
-    ...out.transport, attempt: ctx.attempts, upstreamPath: 'generateContent',
+    ...out.transport, attempt: ctx.attempts, upstreamPath: bridge.mode === 'generate-content' ? 'generateContent' : undefined,
     heartbeatCount: bridge.heartbeats, bytes: out.body.length,
     dur: `${((Date.now() - ctx.startedAt) / 1000).toFixed(1)}s`,
     ...usageFields, finishReason: json.candidates?.[0]?.finishReason || json.promptFeedback?.blockReason,
   });
-  record({ id: ctx.id, at: new Date().toISOString(), path: ctx.summary.path,
-    model: ctx.summary.model, stream: true, geminiMode: 'generate-content',
+  record({ ...ctx.modelRoute, id: ctx.id, at: new Date().toISOString(), path: ctx.summary.path,
+    model: ctx.summary.model, stream: true, geminiMode: bridge.mode,
     attempts: ctx.attempts, attemptLog: ctx.attemptLog, status: out.status,
     durationMs: Date.now() - ctx.startedAt, upstreamHeadersMs: out.upstreamHeadersMs,
     usage, ...usageFields, session: ctx.sessionId });
@@ -1960,6 +2091,7 @@ function finishJson(res, out, ctx) {
   const effort = out.json && out.json.reasoning ? out.json.reasoning.effort : null;
   checkReasoning(ctx.id, ctx.summary.effort, effort, details.reasoning_tokens);
   record({
+    ...ctx.modelRoute,
     id: ctx.id,
     at: new Date().toISOString(),
     path: ctx.summary.path,
@@ -2148,6 +2280,7 @@ function finishFail(res, out, ctx) {
   });
 
   record({
+    ...out.modelRoute,
     id: ctx.id,
     at: new Date().toISOString(),
     path: ctx.summary.path,
@@ -2290,6 +2423,7 @@ function admin(req, res, url) {
       breaker: { open: breakerOpen(), until: breaker.openUntil || null },
       proxy: cfg.upstream.resolvedProxy || 'direct',
       streamIdleTimeoutMs: cfg.timeout.idleMs,
+      keepAliveDrainMs: cfg.http.keepAliveDrainMs,
       modelCooldownMs: modelCooldown.baseMs,
       respectRetryAfter: cfg.retry.respectRetryAfter,
     });
@@ -2337,6 +2471,7 @@ function admin(req, res, url) {
         anthropicFirstEventMs: cfg.timeout.anthropicFirstEventMs,
         anthropicHeadersMs: cfg.timeout.anthropicHeadersMs,
         idleMs: cfg.timeout.idleMs,
+        keepAliveDrainMs: cfg.http.keepAliveDrainMs,
         stripEncryptedOn400: cfg.compact.stripEncryptedOn400,
       },
     });

@@ -348,6 +348,52 @@ function geminiFrames(text) {
   });
 }
 
+test('concurrent Antigravity models keep native paths and independent outcomes despite force and aliases', async (t) => {
+  let releaseNeon;
+  t.after(() => releaseNeon?.());
+  const error = { error: { code: 'model_not_found', type: 'new_api_error', message: 'No channel for gemini-4-carbon' } };
+  const gw = await fixture(t, (res, req) => {
+    if (req.path.includes('gemini-4-carbon:')) {
+      res.writeHead(503, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify(error));
+    }
+    assert.equal(req.path, '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse');
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'neon output' }] } }],
+      modelVersion: 'gemini-4-neon' })}\n\n`);
+    releaseNeon = () => res.end(`data: ${JSON.stringify({ candidates: [{ finishReason: 'STOP' }],
+      modelVersion: 'gemini-4-neon' })}\n\n`);
+  }, { upstream: geminiConfig.upstream,
+    model: { force: 'gpt-do-not-inject', aliases: { 'gemini-4-neon': 'gemini-4-carbon' }, fallback: ['gemini-4-carbon'] } });
+  const options = { body: JSON.stringify(geminiBody), headers: geminiOptions.headers, signal: AbortSignal.timeout(5000) };
+  const neon = await gw.post({}, { ...options, path: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse' });
+  assert.equal(neon.status, 200, 'the first native chunk must be forwarded before completion');
+  const carbon = await gw.post({}, { ...options, path: '/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse' });
+  assert.equal(carbon.status, 503);
+  assert.equal(carbon.headers.get('x-gateway-attempts'), '1');
+  assert.deepEqual(await carbon.json(), error);
+  assert.equal(gw.requests.length, 2);
+  releaseNeon();
+  assert.match(await neon.text(), /neon output/);
+  for (const request of gw.requests) assert.deepEqual(request.body, geminiBody);
+  const recent = await gw.admin('/__gateway/recent');
+  for (const model of ['gemini-4-carbon', 'gemini-4-neon']) {
+    const record = recent.find((r) => r.clientModel === model);
+    assert.ok(record, JSON.stringify(recent));
+    assert.equal(record.upstreamRequestedModel, model);
+    assert.equal(record.requestModelSource, 'client-url');
+    assert.equal(record.modelRewritten, false);
+    assert.equal(record.clientPath, `/v1beta/models/${model}:streamGenerateContent`);
+    assert.equal(record.status, model.endsWith('carbon') ? 503 : 200);
+  }
+  const repeated = await gw.post({}, { ...options, path: '/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse' });
+  assert.equal(repeated.status, 503);
+  assert.deepEqual(await repeated.json(), error);
+  assert.equal(gw.requests.length, 3, 'a new client request must still reach the upstream');
+  assert.equal((await gw.stats()).fallbacks, 0);
+  assert.match(gw.output(), /clientModel=gemini-4-neon upstreamRequestedModel=gemini-4-neon requestModelSource=client-url modelRewritten=false/);
+});
+
 test('Gemini bridge sends headers and JSON heartbeats before slow generation and preserves tools/signatures', async (t) => {
   let release;
   const gw = await fixture(t, (res) => {
@@ -642,17 +688,18 @@ test('Antigravity pool uses the requested wire protocol and never borrows an una
   assert.equal(gw.requests.length, 1);
 });
 
-test('model_not_found preserves upstream HTTP 503 without cooling or rotating a client session', async (t) => {
+test('model_not_found preserves upstream HTTP 503 without retrying, cooling or rotating a client session', async (t) => {
   const gw = await fixture(t, (res) => jsonError(res, { code: 'model_not_found', type: 'new_api_error',
     message: 'No available channel for model gemini-example under group default (distributor)' }, 503),
     { upstream: { keyRouting: isolatedRouting }, retry: { maxAttempts: 2 } });
   for (let i = 0; i < 2; i++) {
     const response = await gw.post({ model: 'gemini-example' }, { path: '/v1/chat/completions' });
     assert.equal(response.status, 503);
-    assert.equal(response.headers.get('x-gateway-attempts'), '2');
+    assert.equal(response.headers.get('x-gateway-attempts'), '1');
     await response.text();
   }
   assert.ok(gw.requests.every((r) => r.headers.session_id === 'client-session'));
+  assert.equal(gw.requests.length, 2);
   assert.equal((await gw.stats()).sessions.cooling, 0);
   assert.match(gw.output(), /本次上游返回模型\/渠道错误/);
 });
@@ -892,18 +939,21 @@ test('a server wait exceeding the retry budget returns immediately and is not sh
 });
 
 test('a hanging retry is stopped within the remaining elapsed-time budget', async (t) => {
+  // Leave room for Windows scheduling and request preparation so this test
+  // exercises a hanging second attempt rather than correctly skipping it.
+  const budgetMs = 1000;
   const gw = await fixture(t, (res, req, requests) => {
     if (requests.length === 1) jsonError(res, { type: 'server_error', message: 'temporary failure' }, 500);
     else {
       const timer = setTimeout(() => success(res, req.body), 5000);
       res.once('close', () => clearTimeout(timer));
     }
-  }, { retry: { maxElapsedMs: 200 } });
+  }, { retry: { maxElapsedMs: budgetMs } });
   const started = Date.now();
   const response = await gw.post();
   assert.equal(response.status, 504);
   await response.text();
-  assert.ok(Date.now() - started < 1100);
+  assert.ok(Date.now() - started < budgetMs + 1000);
   assert.equal(gw.requests.length, 2);
 });
 
@@ -1011,6 +1061,113 @@ const encryptedInput = (value = 'ciphertext-from-original') => [
 ];
 const invalidCipher = { type: 'invalid_request_error', code: 'invalid_encrypted_content', message: 'encrypted history belongs to another account' };
 const hasCipher = (body) => Array.isArray(body.input) && body.input.some((item) => item && item.encrypted_content);
+
+test('Codex preserves independent conversation and cache keys in encrypted Responses and compact requests', async (t) => {
+  const gw = await fixture(t, (res, req) => {
+    if (req.headers.conversation_id !== 'conversation-independent' || req.body.prompt_cache_key !== 'cache-independent') {
+      return jsonError(res, invalidCipher, 400);
+    }
+    if (req.path.endsWith('/compact')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id: 'compact-ok', output: [{ type: 'compaction', encrypted_content: 'new-summary' }] }));
+    }
+    success(res, req.body);
+  });
+  const input = encryptedInput();
+  for (const pathname of ['/v1/responses', '/v1/responses/compact']) {
+    const response = await gw.post({ input, prompt_cache_key: 'cache-independent', stream: !pathname.endsWith('/compact') },
+      { path: pathname, headers: { conversation_id: 'conversation-independent' } });
+    assert.equal(response.status, 200);
+    await response.text();
+    const request = gw.requests.at(-1);
+    assert.equal(request.headers.session_id, 'client-session');
+    assert.equal(request.headers.conversation_id, 'conversation-independent');
+    assert.equal(request.headers['x-codex-turn-state'], 'old-state');
+    assert.equal(request.body.prompt_cache_key, 'cache-independent');
+    assert.deepEqual(request.body.input, input);
+  }
+  assert.equal((await gw.stats()).stripRetries, 0);
+});
+
+test('upstream encrypted validation errors remain unchanged on repeated Responses and compact requests by default', async (t) => {
+  const original = { request_id: 'upstream-encrypted-rejection',
+    error: { ...invalidCipher, param: '', details: [{ reason: 'upstream-provided' }] } };
+  const gw = await fixture(t, (res) => {
+    res.writeHead(400, { 'content-type': 'application/json', 'x-request-id': original.request_id });
+    res.end(JSON.stringify(original));
+  });
+  const input = encryptedInput();
+  for (const pathname of ['/v1/responses', '/v1/responses/compact', '/v1/responses']) {
+    const response = await gw.post({ input }, { path: pathname, headers: { conversation_id: 'conversation-independent' } });
+    assert.equal(response.status, 400);
+    assert.equal(response.headers.get('x-gateway-status-origin'), 'upstream-http');
+    assert.equal(response.headers.get('x-gateway-attempts'), '1');
+    assert.deepEqual(await response.json(), original);
+    const request = gw.requests.at(-1);
+    assert.equal(request.headers.session_id, 'client-session');
+    assert.equal(request.headers.conversation_id, 'conversation-independent');
+    assert.deepEqual(request.body.input, input);
+  }
+  assert.equal(gw.requests.length, 3);
+  const stats = await gw.stats();
+  assert.equal(stats.stripRetries, 0);
+  assert.equal(stats.keySwitches, 0);
+  assert.equal(stats.sessions.rotations, 0);
+  assert.match(gw.output(), /上游拒绝加密历史，保留原请求并返回上游错误/);
+  assert.doesNotMatch(gw.output(), /可能是上游账号、组织或路由发生改变/);
+});
+
+test('Codex session aliases retain independent conversation and cache keys across retry and restart', async (t) => {
+  let acceptedSession;
+  const gw = await fixture(t, (res, req, requests) => {
+    if (req.headers.conversation_id !== 'conversation-independent' || req.body.prompt_cache_key !== 'cache-independent') {
+      return jsonError(res, invalidCipher, 400);
+    }
+    if (requests.length === 1) return failStream(res, rateError, { 'retry-after-ms': '40' });
+    if (hasCipher(req.body) && req.headers['x-session-id'] !== acceptedSession) return jsonError(res, invalidCipher, 400);
+    acceptedSession = req.headers['x-session-id'];
+    success(res, req.body);
+  });
+  const headers = { session_id: '', 'x-session-id': 'client-alias', conversation_id: 'conversation-independent' };
+  const prime = await gw.post({ prompt_cache_key: 'cache-independent' }, { headers });
+  assert.equal(prime.status, 200);
+  await prime.text();
+  assert.notEqual(acceptedSession, 'client-alias');
+  await gw.restart();
+  const input = encryptedInput();
+  const resumed = await gw.post({ input, prompt_cache_key: 'cache-independent' }, { headers });
+  assert.equal(resumed.status, 200);
+  await resumed.text();
+  assert.equal(gw.requests.length, 3);
+  for (const request of gw.requests) {
+    assert.equal(request.headers.session_id, '');
+    assert.equal(request.headers.conversation_id, 'conversation-independent');
+    assert.equal(request.body.prompt_cache_key, 'cache-independent');
+  }
+  assert.equal(gw.requests[0].headers['x-session-id'], 'client-alias');
+  assert.equal(gw.requests[1].headers['x-session-id'], acceptedSession);
+  assert.equal(gw.requests[2].headers['x-session-id'], acceptedSession);
+  assert.deepEqual(gw.requests[2].body.input, input);
+});
+
+test('session-bound conversation and cache keys follow an accepted retry on later plaintext requests', async (t) => {
+  const gw = await fixture(t, (res, req, requests) => {
+    if (requests.length === 1) failStream(res, rateError, { 'retry-after-ms': '40' });
+    else success(res, req.body);
+  });
+  for (let n = 0; n < 2; n++) {
+    const response = await gw.post({ prompt_cache_key: 'client-session' }, { headers: { conversation_id: 'client-session' } });
+    assert.equal(response.status, 200);
+    await response.text();
+  }
+  assert.equal(gw.requests.length, 3);
+  assert.notEqual(gw.requests[1].headers.session_id, 'client-session');
+  assert.equal(gw.requests[2].headers.session_id, gw.requests[1].headers.session_id);
+  for (const request of gw.requests) {
+    assert.equal(request.headers.conversation_id, request.headers.session_id);
+    assert.equal(request.body.prompt_cache_key, request.headers.session_id);
+  }
+});
 
 test('encrypted history retries on its original key/session and preserves all request state', async (t) => {
   const gw = await fixture(t, (res, req, requests) => {
@@ -1485,4 +1642,121 @@ test('AT is displayed in health, hello and circuit-breaker errors while CONNECT 
   assert.equal(blocked.headers.get('x-gateway-attempts'), '0');
   assert.match((await blocked.json()).error.message, /网关已熔断/);
   assert.deepEqual(targets, [host + ':443']);
+});
+
+test('native Gemini stream sends delayed SSE heartbeats while waiting, then streams native chunks and trailing usage', async (t) => {
+  const gw = await fixture(t, (res, req, requests) => {
+    if (requests.length === 1) {
+      // Slow native stream (> streamHeartbeatDelayMs): emits heartbeats, then real chunks + trailing usageMetadata.
+      const timer = setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'part1' }] } }], modelVersion: 'gemini-example' })}\n\n`);
+        setTimeout(() => {
+          res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'part2' }] }, finishReason: 'STOP' }], modelVersion: 'gemini-example' })}\n\n`);
+          setTimeout(() => {
+            res.end(`data: ${JSON.stringify({ candidates: [], usageMetadata: { promptTokenCount: 42, candidatesTokenCount: 9 } })}\n\n`);
+          }, 20);
+        }, 15);
+      }, 90);
+      res.once('close', () => clearTimeout(timer));
+      return;
+    }
+    if (requests.length === 2) {
+      // Slow failure after heartbeats started -> numeric Go GenAI SSE error frame.
+      const timer = setTimeout(() => jsonError(res, { code: 'overloaded', message: 'slow upstream failed' }, 503), 90);
+      res.once('close', () => clearTimeout(timer));
+      return;
+    }
+    // Fast failure (< streamHeartbeatDelayMs) -> untouched raw HTTP 503 JSON.
+    jsonError(res, { code: 'model_not_found', message: 'fast missing model' }, 503);
+  }, {
+    upstream: geminiConfig.upstream,
+    gemini: { antigravityStreamViaGenerate: false, streamHeartbeatDelayMs: 35, heartbeatMs: 20, timeoutMs: 2000 },
+    retry: { maxAttempts: 1 },
+  });
+
+  const slowOk = await gw.post({}, geminiOptions);
+  assert.equal(slowOk.status, 200);
+  assert.equal(slowOk.headers.get('x-gateway-gemini-mode'), 'stream-keepalive');
+  const frames = geminiFrames(await slowOk.text());
+  assert.ok(frames.length >= 4, JSON.stringify(frames));
+  assert.equal(JSON.stringify(frames[0]), '{}');
+  assert.ok(frames.some((f) => f.candidates?.[0]?.content?.parts?.[0]?.text === 'part1'));
+  assert.ok(frames.some((f) => f.candidates?.[0]?.finishReason === 'STOP'));
+  assert.equal(frames.at(-1).usageMetadata.promptTokenCount, 42);
+  const recent = await gw.admin('/__gateway/recent?n=1');
+  assert.equal(recent[0].usage.inputTokens, 42);
+  assert.equal(recent[0].usage.outputTokens, 9);
+
+  const slowFail = await gw.post({}, geminiOptions);
+  assert.equal(slowFail.status, 200);
+  assert.equal(slowFail.headers.get('x-gateway-gemini-mode'), 'stream-keepalive');
+  const failFrames = geminiFrames(await slowFail.text());
+  assert.equal(JSON.stringify(failFrames[0]), '{}');
+  assert.equal(failFrames.at(-1).error.code, 503);
+  assert.equal(failFrames.at(-1).error.message, 'slow upstream failed');
+
+  const fastFail = await gw.post({}, geminiOptions);
+  assert.equal(fastFail.status, 503);
+  assert.equal(fastFail.headers.get('x-gateway-gemini-mode'), null);
+  assert.equal((await fastFail.json()).error.code, 'model_not_found');
+});
+
+test('mid-stream Gemini native SSE truncation emits a numeric Go GenAI error frame', async (t) => {
+  const gw = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'half' }] } }] })}\n\n`);
+    res.end();
+  }, { upstream: geminiConfig.upstream, retry: { maxAttempts: 1 } });
+  const response = await gw.post({}, geminiOptions);
+  assert.equal(response.status, 200);
+  const frames = geminiFrames(await response.text());
+  assert.equal(frames[0].candidates[0].content.parts[0].text, 'half');
+  assert.equal(frames.at(-1).error.code, 502);
+  assert.match(frames.at(-1).error.message, /输出途中断开/);
+});
+
+test('non-retryable 400 slower than maxElapsedMs reports non-retryable reason instead of budget exhaustion', async (t) => {
+  const gw = await fixture(t, (res) => {
+    setTimeout(() => jsonError(res, invalidCipher, 400), 80);
+  }, { retry: { maxElapsedMs: 40, maxAttempts: 3 } });
+  const response = await gw.post({ input: encryptedInput() });
+  assert.equal(response.status, 400);
+  await response.text();
+  assert.equal(gw.requests.length, 1);
+  assert.match(gw.output(), /停止重试，向客户端返回本次失败.*reason=本次错误不重试/);
+  assert.doesNotMatch(gw.output(), /reason=内部重试预算已用尽/);
+});
+
+test('session_concurrency_limit on a single-key pool keeps session with extended backoff while ordinary 429 syncs thread-id', async (t) => {
+  const gw = await fixture(t, (res, req, requests) => {
+    if (requests.length === 1) {
+      return jsonError(res, { code: 'session_concurrency_limit', type: 'new_api_error',
+        message: 'Channel concurrent session limit reached, please retry later' }, 429);
+    }
+    if (requests.length === 2) return success(res, req.body);
+    if (requests.length === 3) return failStream(res, rateError);
+    success(res, req.body);
+  }, {
+    upstream: { keyRouting: isolatedRouting },
+    retry: { maxAttempts: 3, rateLimitMaxAttempts: 2, baseDelayMs: 40, maxDelayMs: 200, jitterRatio: 0 },
+  });
+  const headers = { session_id: '', 'session-id': 'client-session', 'thread-id': 'client-session' };
+  const concurrent = await gw.post({ prompt_cache_key: 'client-session' }, { headers });
+  assert.equal(concurrent.status, 200);
+  await concurrent.text();
+  assert.equal(gw.requests.length, 2);
+  // Single-key pool must not mint a new session slot on session_concurrency_limit and must wait >= 3 * baseDelayMs.
+  assert.equal(gw.requests[0].headers['session-id'], 'client-session');
+  assert.equal(gw.requests[1].headers['session-id'], 'client-session');
+  assert.equal(gw.requests[1].headers['thread-id'], 'client-session');
+  assert.ok(gw.requests[1].at - gw.requests[0].at >= 100, `expected >=100ms concurrency backoff, got ${gw.requests[1].at - gw.requests[0].at}ms`);
+
+  // Ordinary token rate limit still rotates session-id AND syncs matching thread-id.
+  const tokenLimited = await gw.post({ prompt_cache_key: 'client-session' }, { headers });
+  assert.equal(tokenLimited.status, 200);
+  await tokenLimited.text();
+  assert.equal(gw.requests.length, 4);
+  assert.notEqual(gw.requests[3].headers['session-id'], 'client-session');
+  assert.equal(gw.requests[3].headers['thread-id'], gw.requests[3].headers['session-id']);
 });

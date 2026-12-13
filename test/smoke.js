@@ -129,6 +129,7 @@ async function main() {
       {
         retry: { baseDelayMs: 60, maxDelayMs: 400, maxAttempts: 3, channelMaxAttempts: 2 },
         model: { cooldownMs: 2000 },
+        compact: { stripEncryptedOn400: true },
         timeout: { firstEventMs: 700, idleMs: 10000 },
         log: { dir: path.join(tmp, 'logs'), level: 'debug', color: false },
       },
@@ -597,6 +598,7 @@ async function main() {
     const gwA = await startGateway(
       {
         retry: { baseDelayMs: 40, maxDelayMs: 120, maxAttempts: 4, channelMaxAttempts: 2 },
+        compact: { stripEncryptedOn400: true },
         model: {
           cooldownMs: 30000, // 本组最后一项验证管理接口清除已开启的模型冷却
           anthropicDefault: 'claude-fable-5-2',

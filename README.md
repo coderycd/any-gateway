@@ -25,7 +25,7 @@ AT_HOST=$(node -p "new URL(require('./lib/upstream-name').AT_BASE).hostname")
 | 思维强度被悄悄降级（high 实际跑 low） | 从请求体和 SSE 流里解析真实 `reasoning.effort`，降级时打 WARN |
 | 持续性 429 | 无加密状态时可换 key / 会话；加密或服务器端历史保持原绑定，按限额等待或快速失败 |
 | 会话绑定的上游资源没了（502） | 同上，换会话 ID 重新分配 |
-| compaction 400「无法解密的加密块」 | 仅在 compaction 请求上剥离 `encrypted_content` 后重试一次，避免普通请求持续 0 缓存 |
+| 400「无法解密的加密块」 | 默认保留加密历史及原 key/会话，返回上游原始错误；剥离兼容需显式开启 |
 | 请求体积太大（高清截图） | 超过阈值的图片做微损压缩，降低请求大小 |
 | 请求 4~5 分钟没有首字 | 首字超时（默认 120s）直接掐断重试 |
 
@@ -381,9 +381,8 @@ WARN 本次请求由备用模型完成 requested=gpt-6-astra actual=gpt-6.1-sol 
 - 备用模型有独立的尝试预算，不会被主模型的次数耗尽
 - 成功只清除实际成功模型的冷却；备用模型成功不能证明主模型已恢复。
 
-> **跨模型降级会撞 `400 invalid_encrypted_content`**：推理块的 `encrypted_content` 跟模型绑定，
-> 会话历史里 A 模型的密文 B 模型解不开。所以一旦降级链真的生效过，**这个会话就废了**——
-> 后面的每一轮都会 400，只能新建会话。这也是一条"别配降级链"的硬理由。
+> **跨模型或路由切换可能触发 `400 invalid_encrypted_content`**：推理块是上游生成的不可读状态，
+> 能否在新模型或路由上继续使用，以上游验证为准。网关不根据这个错误断定整个会话已失效。
 > 2026-11-13 实测：`gpt-6-astra` → `gpt-6.1-sol` 降级后，下一轮立刻 400 `invalid_encrypted_content`。
 
 > 2026-11-13 实测：`gpt-6.1-sol` 在 `/v1/chat/completions` 和 `/v1/responses` 上都回
@@ -445,7 +444,13 @@ node gateway.js --keys sk-aaa,sk-bbb
 
 客户端使用 OpenAI 兼容接口时，base URL 填 `http://127.0.0.1:8787/v1`；使用 Gemini 原生接口时填 `http://127.0.0.1:8787`，客户端发来的 `/v1beta/models` 会转发到上游 `/v1beta/models`，不会拼成 `/v1/v1beta/models`。上游仍需支持相应接口。Chat Completions 和 Gemini 原生 SSE 均能在正文或工具分片到达时开始转发。
 
+原生请求的模型由客户端 URL 决定，不应用通用 `model.force` / `model.aliases` / `model.fallback`。请求、成功和失败日志以及 `/__gateway/recent` 记录 `clientModel`、`upstreamRequestedModel`、`requestModelSource=client-url`、`modelRewritten` 和不含查询串的 `clientPath`，用于按请求 ID 核对模型来源；上游实际返回的模型仍单独记录为 `upstreamModel`。不同请求可同时使用不同模型，不能把一条请求的错误当成另一条的结果。
+
+若主对话选了一个模型，日志仍出现其他模型，应同时检查 Antigravity 的 `~/.gemini/config/config.json` 中 `models.defaultModelId` 和客户端语言服务日志。对话标题等后台任务可能使用默认模型；`conversation title generation` 错误可确认是标题任务。网关不会根据小包或无工具请求猜测用途，也不会将它自动改写成另一个模型。
+
 网关保留客户端的 `User-Agent`、`x-goog-api-client` 等请求头；识别为 Antigravity 的请求不会额外注入 Codex 的 `session_id` / `conversation_id`。上游说“仅支持 Antigravity”并不能确定它要求哪个参数；需确认该渠道的模型 ID、Key 分组、API 地址及明确规定的请求头。`model_not_found` / `No available channel for model ... under group default` 表示当前 Key 的分组未能分配该模型渠道，网关不会因此把会话拉入冷却。
+
+上游明确返回 `model_not_found` / `unsupported_model` / `not_found_error` 时，网关保留实际 HTTP 状态与错误正文，停止在同一模型/Key 上重复尝试；下一次客户端请求仍可正常转发，不设置推断性模型冷却。
 
 推荐直接在 `upstream` 中填写 Antigravity 专用 Key：
 
@@ -476,11 +481,16 @@ Gemini 原生请求保留 `contents` / `generationConfig`，不注入 OpenAI 的
 
 CC Switch 4.0.47 获取 Gemini 原生模型时只识别 `models[].name` 中的 `models/` 资源名前缀。若上游返回裸模型 ID，即使 HTTP 200，客户端仍会得到空列表。网关对原生 `GET /v1beta/models` / `/v1alpha/models` 自动补此前缀，保留分页和其他元数据；不会据此补写生成方法或宣称模型渠道可用。模型列表成功后仍需单独验证生成请求。
 
-若已确认同一模型的 `generateContent` 能生成，而 `streamGenerateContent` 空流或长期无响应，可在顶层启用 Antigravity 的非流式上游兼容：
+上游 `streamGenerateContent` 已修复时，应将 `gemini.antigravityStreamViaGenerate` 设为 `false`（默认值），并重启网关。请求会保留 `streamGenerateContent?alt=sse`，在正文、思考或工具分片到达时开始转发，无需等待整段生成完成。
+
+原生流式默认开启延迟心跳保活（`gemini.streamHeartbeatDelayMs: 15000`，`0` 为禁用）：上游在 15 秒内返回首字或错误时完全透传；若大上下文思考导致等待超过 15 秒，网关会提前返回 `200 text/event-stream` 并按 `heartbeatMs` 发送 `data: {}` 防止客户端在 60 秒断开，待上游首字到达后无缝切回原生分片流式转发。此外，流式收到协议终止事件后会按 `http.keepAliveDrainMs`（默认 `1500ms`）短暂排空尾部分块结束符以复用 keep-alive 连接，减少重复 TLS 握手。
+
+仅当已确认同一模型的 `generateContent` 能生成，而 `streamGenerateContent` 空流或长期无响应时，可在顶层启用 Antigravity 的非流式上游兼容：
 
 ```json
 "gemini": {
   "antigravityStreamViaGenerate": true,
+  "streamHeartbeatDelayMs": 15000,
   "heartbeatMs": 15000,
   "timeoutMs": 600000
 }
@@ -523,22 +533,13 @@ WARN Claude 上游暂不可用，保留当前会话和 key status=429 session=�
 
 上游 HTTP 错误用 `statusOrigin=upstream-http` 标记；HTTP 200 内明确提供的数值错误码用 `upstream-error-code` 标记；必要的协议封装或网关自行生成的错误用 `gateway-protocol-adaptation` 标记。本地等待、次数与重试预算用 `gateway-config` 标记，不能作为上游渠道限制。上游正文、原始错误代码与提供的限流头独立保留；不添加 `param:null` 等默认错误字段，也不把缺失的 token 用量写成 0。大请求不会被自动削减配置的重试次数。
 
-### 4. compaction 400 剥离加密块
+### 4. 上游加密历史验证失败
 
-判定为 compaction 请求（满足任一）：
+`compact.stripEncryptedOn400` 默认 `false`。上游返回 `400 invalid_encrypted_content` 时，普通 Responses 和独立 `/v1/responses/compact` 都保留原加密历史，返回上游实际状态和错误正文，不通过删除历史制造成功响应。错误本身不能证明账号、组织或模型发生了变化。
 
-- 路径是 `/v1/responses/compact`
-- `input` 里有 `type: compaction` / `compaction_summary` 的条目
-- 模型名带 `compact`
+网关保留客户端独立的 `conversation_id`、`prompt_cache_key` 和 `x-codex-turn-state`。只有会话头或缓存键原本等于客户端会话 ID，且网关实际使用了新的会话候选或已接受的会话映射时，才随会话更新；`session-id` / `x-session-id` 等别名遵循相同规则。
 
-此时若上游返回 400 且错误文案命中加密块关键字（`encrypted content` / `could not decrypt` / `无法解密` 等），网关会：
-
-1. `reasoning` 条目删掉 `encrypted_content`（保留 summary）
-2. `compaction` / `compaction_summary` 条目整条丢弃（它本身只是加密块载体）
-3. 用干净 body 重试一次
-
-**只在 compaction 上做**，普通请求即使 400 也不剥离 —— 否则每次请求都丢加密块，缓存永远命中不了。
-把 `compact.onlyCompaction` 设成 `false` 可以全局生效（不推荐）。
+若明确需要旧的剥离兼容，可显式设置 `compact.stripEncryptedOn400=true`。`compact.onlyCompaction=true` 将其限制在独立压缩请求；普通 Responses 中的历史 compaction 项不算新的压缩操作。保护模式下已有加密压缩摘要和未经验证的替代 key 请求仍禁止剥离。
 
 ### 5. 图片压缩
 
@@ -824,17 +825,9 @@ ERROR 上游中途断流：没发终止事件就关连接，客户端看到的�
 
 ### `400 invalid_encrypted_content` 到底是谁的错
 
-加密推理块（`encrypted_content`）是**跟模型绑定的**：A 模型产生的密文，B 模型解不开。
-所以这个 400 只在两种情况下出现：
+`upstreamHttpStatus=400`、`errorOrigin=upstream`、`upstreamErrorCode=invalid_encrypted_content` 表示本次上游拒绝了加密历史。网关保留模型、加密块和已接受的 key/会话绑定，记录上游诊断并返回原始错误。
 
-| 场景 | 日志 | 怎么办 |
-|---|---|---|
-| 中途换过模型（`model.fallback` 降级） | `加密推理块不兼容：会话历史里的 reasoning 是别的模型产生的` | 别配 `model.fallback`。默认就是空的：客户端选什么就发什么 |
-| 断流后客户端存了半截 reasoning | 同上，且上一轮是 `← 流结束 truncated` | 新建会话（最干净）。断流已改为补失败事件，不会再产生这种历史 |
-
-网关默认**不会**偷偷剥离这些块（剥离 = 丢掉思考上下文 = 后续持续降智）。
-真要让它在普通请求上也自动剥离，把 `compact.onlyCompaction` 设为 `false`，
-但这是拿质量换可用性，自己权衡。
+同名模型也可能经由不同的上游路由，但这个错误无法单独证明账号、组织、模型或历史内容发生了哪种变化。应将本次上游请求 ID 和原始错误提供给渠道方确认；网关无法解密、修复或重建这些加密块。
 
 ## 测试
 
@@ -959,7 +952,7 @@ DNS 或网络不通，同上，优先查代理。
 | `timeout.anthropicFirstEventMs` | 300000 | Claude 协议的首字超时（大上下文更宽容） |
 | `retry.anthropicZombieMaxAttempts` | 1 | Claude 僵尸请求最多重试几次（不换号） |
 | `timeout.idleMs` | 300000 | 推流/响应收集的空闲超时；0 禁用空闲检查，非流式收集仍受总预算约束 |
-| `compact.stripEncryptedOn400` | true | 400 时剥离加密块 |
+| `compact.stripEncryptedOn400` | false | 显式开启后才允许在 400 时剥离无效块并重试；默认保留上游原始错误与历史 |
 | `compact.onlyCompaction` | true | 只在 compaction 请求上剥离 |
 | `compact.stripHistoryThinking` | **false** | 剥掉历史 thinking 块。默认关：会丢推理链、掉质量，请求体大请用 `/compact` 或新开会话 |
 | `compact.stripHistoryThresholdBytes` | 900000 | 上面那条的触发阈值（仅 `stripHistoryThinking=true` 时生效） |
@@ -1004,11 +997,12 @@ DNS 或网络不通，同上，优先查代理。
 等待超过预算就直接返回 429。纯文本请求仍可切换。
 失败的重试候选不会覆盖已接受的绑定；有效 Responses 输出的绑定保存在
 `logs/session-affinity.json`，重启后可恢复，key 用 SHA-256 指纹识别。
+请求日志的 `affinity=last-accepted` 仅表示沿用上一次成功的 Key/会话记录，不代表网关验证了密文，也不能确认上游实际后端账号保持不变。
 旧历史缺少绑定记录时，网关保留客户端原会话，优先尝试配置中的主 key。原绑定 key 或主 key 已移出当前池时，
 网关在本次请求中固定使用池内替代 key。上游如果拒绝密文，网关返回该错误，保留历史和上次成功的绑定。
 普通 `/responses` 中携带历史 compaction 项不算新的压缩操作。
 已有加密压缩摘要承载先前历史，保护模式下即使调用 `/responses/compact` 也不会自动删除它。
-不含这类历史摘要的独立 compact 请求仍可按 `compact.stripEncryptedOn400` 配置剥离无效 reasoning 字段。
+不含这类历史摘要的独立 compact 请求，只有显式开启 `compact.stripEncryptedOn400` 才可剥离无效 reasoning 字段；默认保留上游错误。
 
 **上下文窗口与每分钟令牌限额是两项限制。** 模型能够容纳长上下文，并不代表
 中转所在区域拥有足够的 TPM。请求体字节数也不是输入 token 数：工具定义、历史工具结果、
