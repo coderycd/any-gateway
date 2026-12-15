@@ -22,6 +22,7 @@
   },
   "model": {
     "default": "gpt-6-astra",
+    "defaultServiceTier": "",
     "anthropicDefault": "claude-fable-5-2",
     "anthropicForce": "claude-fable-5-2",
     "force": "",

@@ -215,9 +215,59 @@ test('service tiers are preserved through key retries and logged separately from
     assert.equal(!!record.failed, !!current.fail);
   }
   assert.match(gw.output(), /→ POST \/v1\/responses[^\n]*requestedServiceTier=priority/);
-  assert.match(gw.output(), /← 流结束 completed[^\n]*requestedServiceTier=priority upstreamServiceTier=default/);
-  assert.match(gw.output(), /← 200 完成[^\n]*requestedServiceTier=fast upstreamServiceTier=priority/);
-  assert.match(gw.output(), /请求最终失败[^\n]*requestedServiceTier=fast upstreamServiceTier=unknown/);
+  assert.match(gw.output(), /← 流结束 completed[^\n]*requestedServiceTier=priority[^\n]*upstreamServiceTier=default/);
+  assert.match(gw.output(), /← 200 完成[^\n]*requestedServiceTier=fast[^\n]*upstreamServiceTier=priority/);
+  assert.match(gw.output(), /请求最终失败[^\n]*requestedServiceTier=fast[^\n]*upstreamServiceTier=unknown/);
+});
+
+test('default service tier fills only missing OpenAI generation fields and survives key failover', async (t) => {
+  let current;
+  let rejected = false;
+  const gw = await fixture(t, (res, req) => {
+    if (current.retry && !rejected) {
+      rejected = true;
+      return jsonError(res, rateError, 429);
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'resp_default_tier', model: req.body.model, output: [],
+      ...(req.body.service_tier == null ? {} : { service_tier: req.body.service_tier }) }));
+  }, { model: { defaultServiceTier: 'priority' }, upstream: { streamify: false } });
+  const health = await (await gw.get('/__gateway/health')).json();
+  assert.equal(health.defaultServiceTier, 'priority');
+  const cases = [
+    { path: '/v1/responses', expected: 'priority', source: 'gateway-default' },
+    { path: '/v1/chat/completions', expected: 'priority', source: 'gateway-default' },
+    ...['default', 'auto', 'flex', 'fast', 'priority', null].map(value =>
+      ({ path: '/v1/responses', value, expected: value, source: 'client' })),
+    { path: '/v1/responses/compact' },
+    { path: '/v1/embeddings' },
+    { path: '/v1/messages' },
+    { path: '/v1/messages/count_tokens' },
+    { path: '/v1beta/models/gemini-example:generateContent' },
+    { path: '/v1/responses', expected: 'priority', source: 'gateway-default', retry: true },
+  ];
+  for (current of cases) {
+    const before = gw.requests.length;
+    const response = await gw.post({ stream: false,
+      ...(Object.hasOwn(current, 'value') ? { service_tier: current.value } : {}) }, { path: current.path });
+    assert.equal(response.status, 200);
+    await response.text();
+    for (const request of gw.requests.slice(before)) {
+      assert.equal(request.body.service_tier, current.expected, current.path);
+      assert.equal(request.body.reasoning.effort, 'xhigh');
+      if (current.expected === undefined) assert.equal(Object.hasOwn(request.body, 'service_tier'), false);
+    }
+    if (current.retry) {
+      assert.equal(gw.requests.length - before, 2);
+      assert.notEqual(gw.requests[before].headers.authorization, gw.requests[before + 1].headers.authorization);
+    }
+    if (current.source) {
+      const recent = await (await gw.get('/__gateway/recent')).json();
+      assert.equal(recent.at(-1).serviceTierSource, current.source);
+      assert.equal(recent.at(-1).requestedServiceTier, current.expected || 'unspecified');
+    }
+  }
+  assert.match(gw.output(), /→ POST \/v1\/responses[^\n]*requestedServiceTier=priority serviceTierSource=gateway-default/);
 });
 
 test('isolated key pools reject overlapping, missing and invalid assignments', () => {

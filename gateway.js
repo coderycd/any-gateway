@@ -553,6 +553,16 @@ async function proxy(req, res, url) {
     // 改了模型就必须重建 bodyBuf —— 否则只改了内存里的 json，发出去的还是原模型名
     if (String(json.model || '') !== requestedModel) bodyBuf = Buffer.from(JSON.stringify(json));
   }
+  // 仅为支持 service_tier 的 OpenAI 生成接口补默认值；显式字段（含 null）保持原样。
+  let serviceTierDefaulted = false;
+  if (req.method === 'POST' && !isAnth && !isGemini &&
+      /\/(?:responses|chat\/completions)\/?$/.test(url.pathname) &&
+      json && typeof json === 'object' && !Array.isArray(json) &&
+      !Object.hasOwn(json, 'service_tier') && cfg.model.defaultServiceTier) {
+    json.service_tier = cfg.model.defaultServiceTier;
+    serviceTierDefaulted = true;
+    bodyBuf = Buffer.from(JSON.stringify(json));
+  }
   // 原生模型只从路径读取用于诊断和重试统计；这里不按 OpenAI 别名或强制模型改写 URL。
   const nativeModel = isGemini ? R.geminiModel(url.pathname) : '';
   const upstreamRequestedModel = isGemini ? R.geminiModel(target.pathname) : '';
@@ -660,6 +670,8 @@ async function proxy(req, res, url) {
   if (!isAnth && !isGemini && req.method === 'POST') {
     summary.requestedServiceTier = typeof json?.service_tier === 'string' && json.service_tier
       ? json.service_tier : 'unspecified';
+    summary.serviceTierSource = serviceTierDefaulted ? 'gateway-default'
+      : json && Object.hasOwn(json, 'service_tier') ? 'client' : 'unspecified';
   }
   if (nativeModel) summary.model = nativeModel;
   summary.path = url.pathname;
@@ -1767,6 +1779,7 @@ function serviceTierFields(ctx, serviceTier) {
   if (ctx.summary.requestedServiceTier === undefined) return {};
   return {
     requestedServiceTier: ctx.summary.requestedServiceTier,
+    serviceTierSource: ctx.summary.serviceTierSource,
     upstreamServiceTier: typeof serviceTier === 'string' && serviceTier ? serviceTier : 'unknown',
   };
 }
@@ -2468,6 +2481,7 @@ function admin(req, res, url) {
       ok: !breakerOpen(),
       upstream: publicBase(cfg.upstream.baseUrl),
       model: cfg.model.force || cfg.model.default,
+      defaultServiceTier: cfg.model.defaultServiceTier || 'unspecified',
       anthropicModel: T.forcedModel(cfg, true) || cfg.model.anthropicDefault,
       anthropicModelLocked: !!T.forcedModel(cfg, true),
       anthropicFallback: T.forcedModel(cfg, true) ? [] : cfg.model.anthropicFallback || [],
@@ -2816,6 +2830,7 @@ server.listen(cfg.listen.port, cfg.listen.host, () => {
     listen: addr,
     upstream: publicBase(cfg.upstream.baseUrl),
     model: cfg.model.force || cfg.model.default,
+    defaultServiceTier: cfg.model.defaultServiceTier || 'unspecified',
     fallback: (cfg.model.fallback && cfg.model.fallback.length) ? cfg.model.fallback.join(' -> ') : '无',
     anthropicModel: T.forcedModel(cfg, true) || cfg.model.anthropicDefault,
     anthropicModelLocked: !!T.forcedModel(cfg, true),

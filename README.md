@@ -313,15 +313,24 @@ WARN  思维强度被降级（疑似降智） requested=high(high) actual=low(lo
 ### 2a. Fast 模式档位
 
 OpenAI 请求中的 `service_tier` 保留透传，重试和切换 Key 时也保留。
-请求日志记录 `requestedServiceTier`；首个有效事件、流结束、非流式完成和最终失败日志记录
+需要网关默认请求 Fast 时，在 `config.json` 中设置 `model.defaultServiceTier="priority"`，重启网关生效：
+
+```json
+{ "model": { "defaultServiceTier": "priority" } }
+```
+
+只对 POST `/responses` 和 `/chat/completions`（含 `/v1` 前缀）且请求体没有 `service_tier` 字段时补入。
+客户端显式提供的值（含 `default`、`auto`、`null`）保持原样；留空关闭默认补入。
+请求日志记录发往上游的 `requestedServiceTier` 和 `serviceTierSource`；首个有效事件、流结束、非流式完成和最终失败日志记录
 `requestedServiceTier` 与 `upstreamServiceTier`，JSONL 和请求历史同样保留这两个字段。
 
 ```text
-INFO → POST /v1/responses ... requestedServiceTier=priority
-INFO ← 流结束 completed ... requestedServiceTier=priority upstreamServiceTier=default
+INFO → POST /v1/responses ... requestedServiceTier=priority serviceTierSource=gateway-default
+INFO ← 流结束 completed ... requestedServiceTier=priority serviceTierSource=gateway-default upstreamServiceTier=default
 ```
 
-`requestedServiceTier=unspecified` 表示客户端未指定档位；`upstreamServiceTier=unknown` 表示上游没有明确返回档位。
+`requestedServiceTier=unspecified` 表示发往上游时未指定档位；`upstreamServiceTier=unknown` 表示上游没有明确返回档位。
+`serviceTierSource=gateway-default` 表示由网关补入，`client` 表示客户端显式提供，`unspecified` 表示双方均未指定。
 上游档位取自 Responses SSE 的 `response.service_tier`、Chat Completions SSE 的 `service_tier` 或非流式 JSON 的 `service_tier`；
 流结束时使用最后一个明确返回的值。请求中的 `fast` / `priority` 只表示客户端请求，实际档位以上游返回为准，`effort` 单独记录思考强度。
 
@@ -933,6 +942,7 @@ DNS 或网络不通，同上，优先查代理。
 | `upstream.apiKey` | - | 留空则透传客户端的 Authorization |
 | `upstream.proxy` | 空 | 空=跟随环境变量，`direct`=强制直连，也可填代理 URL |
 | `model.default` | `gpt-6-astra` | OpenAI 协议请求没带 model 时兜底 |
+| `model.defaultServiceTier` | 空 | OpenAI Responses / Chat Completions 未带 `service_tier` 时补入；设为 `priority` 默认请求 Fast，客户端显式值优先 |
 | `model.anthropicDefault` | `claude-fable-5-2` | `/v1/messages` 请求没带 model 时兜底 |
 | `model.force` | 空 | 非空则强制改写 model（两种协议都改） |
 | `model.aliases` | `{}` | 模型名映射（默认空=原样透传）。开了才改写，如 `{"claude-opus-5":"claude-opus-4-7"}` |
