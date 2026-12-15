@@ -18,6 +18,25 @@ const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const event = (type, data = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
 const start = event('message_start', { message: { id: 'msg_test', model: 'claude-test',
   type: 'message', role: 'assistant', usage: { input_tokens: 2, output_tokens: 0 } } });
+
+test('service tier monitoring retains explicit values across split events without inferring missing tiers', () => {
+  const monitor = new SSEMonitor();
+  monitor.feed(Buffer.from(event('response.created', { response: { service_tier: 'priority' } })));
+  assert.equal(monitor.summary().serviceTier, 'priority');
+  const completed = Buffer.from(event('response.completed', { response: { service_tier: 'default' } }));
+  for (const byte of completed) monitor.feed(Buffer.from([byte]));
+  assert.equal(monitor.summary().serviceTier, 'default');
+
+  const chat = new SSEMonitor();
+  chat.feed(Buffer.from('data: {"choices":[],"service_tier":"fast"}\n\n'));
+  chat.feed(Buffer.from('data: {"choices":[],"service_tier":null}\n\ndata: [DONE]\n\n'));
+  assert.equal(chat.summary().serviceTier, 'fast');
+
+  const missing = new SSEMonitor();
+  missing.feed(Buffer.from(event('response.completed', { response: { status: 'completed' } })));
+  assert.equal(missing.summary().serviceTier, null);
+});
+
 function message(text = 'ok') {
   return start + event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }) +
     event('content_block_delta', { index: 0, delta: { type: 'text_delta', text } }) +

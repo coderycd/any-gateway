@@ -657,6 +657,10 @@ async function proxy(req, res, url) {
 
   const bd = json && Array.isArray(json.messages) ? T.bodyBreakdown(json) : null;
   const summary = T.summarizeRequest(json, bd);
+  if (!isAnth && !isGemini && req.method === 'POST') {
+    summary.requestedServiceTier = typeof json?.service_tier === 'string' && json.service_tier
+      ? json.service_tier : 'unspecified';
+  }
   if (nativeModel) summary.model = nativeModel;
   summary.path = url.pathname;
   // A compaction item in ordinary history is not a new compact operation.
@@ -1277,6 +1281,7 @@ async function proxy(req, res, url) {
       // 首字到达就打一行：客户端"卡住"时能立刻分清是还在排队，还是已经在吐内容
       log.info(id, '首个有效事件到达，开始推流', {
         ...modelRoute,
+        ...serviceTierFields(responseContext, out.monitor.serviceTier),
         ...out.transport,
         gatewayPrepareMs: sentAt - startedAt,
         ttft: out.ttftMs != null ? `${(out.ttftMs / 1000).toFixed(2)}s` : '-',
@@ -1758,6 +1763,14 @@ function logAttemptFailure(id, attemptNo, out, maxAttempts) {
 
 // ---------------------------------------------------------------- 响应写出
 
+function serviceTierFields(ctx, serviceTier) {
+  if (ctx.summary.requestedServiceTier === undefined) return {};
+  return {
+    requestedServiceTier: ctx.summary.requestedServiceTier,
+    upstreamServiceTier: typeof serviceTier === 'string' && serviceTier ? serviceTier : 'unknown',
+  };
+}
+
 function pipeStream(res, out, ctx) {
   const up = out.upstreamRes;
   const monitor = out.monitor;
@@ -1918,6 +1931,7 @@ function pipeStream(res, out, ctx) {
     const usageFields = observeUsage(ctx, s, out.ttftMs);
     log.info(ctx.id, `← 流结束 ${reason}`, Object.assign({}, s, {
       ...ctx.modelRoute,
+      ...serviceTierFields(ctx, s.serviceTier),
       ...out.transport,
       transportPhase: reason === 'client-closed' ? 'client-closed'
         : truncated || monitor.error ? 'stream-failed' : 'completed',
@@ -1936,6 +1950,7 @@ function pipeStream(res, out, ctx) {
     checkReasoning(ctx.id, ctx.summary.effort, s.effort, s.reasoningTokens);
     record({
       ...ctx.modelRoute,
+      ...serviceTierFields(ctx, s.serviceTier),
       id: ctx.id,
       at: new Date().toISOString(),
       path: ctx.summary.path,
@@ -2102,6 +2117,7 @@ function finishJson(res, out, ctx) {
     Object.assign(
       {
         ...out.transport,
+        ...serviceTierFields(ctx, out.json?.service_tier),
         attempt: `${ctx.attempts}`,
         bytes: body.length,
         firstContentMs: out.firstContentAt ? out.firstContentAt - out.sentAt : undefined,
@@ -2137,6 +2153,7 @@ function finishJson(res, out, ctx) {
   checkReasoning(ctx.id, ctx.summary.effort, effort, details.reasoning_tokens);
   record({
     ...ctx.modelRoute,
+    ...serviceTierFields(ctx, out.json?.service_tier),
     id: ctx.id,
     at: new Date().toISOString(),
     path: ctx.summary.path,
@@ -2309,6 +2326,7 @@ function finishFail(res, out, ctx) {
   delete headers['content-encoding'];
 
   log.error(ctx.id, '请求最终失败', {
+    ...serviceTierFields(ctx, out.monitor?.serviceTier ?? out.json?.service_tier),
     ...policy?.fields(),
     ...history, ...pause, ...recovery,
     ...policy?.retryBudget?.fields(), ...failureFields(out), gatewayStatus: status,
@@ -2326,6 +2344,7 @@ function finishFail(res, out, ctx) {
 
   record({
     ...out.modelRoute,
+    ...serviceTierFields(ctx, out.monitor?.serviceTier ?? out.json?.service_tier),
     id: ctx.id,
     at: new Date().toISOString(),
     path: ctx.summary.path,

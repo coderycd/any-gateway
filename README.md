@@ -310,6 +310,21 @@ WARN  思维强度被降级（疑似降智） requested=high(high) actual=low(lo
 档位映射沿用 AT 的规则（**仅 OpenAI 协议**）：`low→low`、`medium/mid/high→high`、`xhigh/max→max`。
 只有实际档位低于请求档位才告警，避免误报。Anthropic 协议没有回传档位，这里不会触发。
 
+### 2a. Fast 模式档位
+
+OpenAI 请求中的 `service_tier` 保留透传，重试和切换 Key 时也保留。
+请求日志记录 `requestedServiceTier`；首个有效事件、流结束、非流式完成和最终失败日志记录
+`requestedServiceTier` 与 `upstreamServiceTier`，JSONL 和请求历史同样保留这两个字段。
+
+```text
+INFO → POST /v1/responses ... requestedServiceTier=priority
+INFO ← 流结束 completed ... requestedServiceTier=priority upstreamServiceTier=default
+```
+
+`requestedServiceTier=unspecified` 表示客户端未指定档位；`upstreamServiceTier=unknown` 表示上游没有明确返回档位。
+上游档位取自 Responses SSE 的 `response.service_tier`、Chat Completions SSE 的 `service_tier` 或非流式 JSON 的 `service_tier`；
+流结束时使用最后一个明确返回的值。请求中的 `fast` / `priority` 只表示客户端请求，实际档位以上游返回为准，`effort` 单独记录思考强度。
+
 ### 2b. 这次到底走了哪个渠道
 
 中转不会在响应头里告诉你"渠道 ID"，但能挖到的痕迹都打出来了，首字那一行就能看到：

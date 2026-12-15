@@ -153,6 +153,73 @@ async function fixture(t, handle, override = {}) {
   };
 }
 
+test('service tiers are preserved through key retries and logged separately from upstream tiers', async (t) => {
+  let current;
+  let rejected = false;
+  const gw = await fixture(t, (res, req) => {
+    if (current.retry && !rejected) {
+      rejected = true;
+      return jsonError(res, rateError, 429);
+    }
+    if (current.fail) return jsonError(res, rateError, 429);
+    const tier = current.actual == null ? {} : { service_tier: current.actual };
+    if (!current.stream) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ id: 'resp_tier', model: req.body.model, output: [], ...tier }));
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (current.chat) {
+      res.write(`data: ${JSON.stringify({ model: req.body.model, choices: [{ delta: { content: 'ok' } }], ...tier })}\n\n`);
+      return res.end('data: [DONE]\n\n');
+    }
+    event(res, 'response.created', { response: { model: req.body.model,
+      ...(current.initial ? { service_tier: current.initial } : {}) } });
+    event(res, 'response.output_text.delta', { delta: 'ok' });
+    // The final tier can differ from response.created, and can arrive in a later HTTP chunk.
+    setTimeout(() => {
+      event(res, 'response.completed', { response: { id: 'resp_tier', status: 'completed', ...tier } });
+      res.end();
+    }, 30);
+  });
+  const cases = [
+    { requested: 'priority', initial: 'priority', actual: 'default', stream: true },
+    { requested: 'fast', actual: 'fast', stream: true, chat: true },
+    { stream: true },
+    { requested: 'fast', actual: 'priority', stream: false },
+    { requested: 'priority', stream: false },
+    { requested: 'priority', actual: 'priority', stream: true, retry: true },
+    { requested: 'fast', stream: true, fail: true },
+  ];
+  for (current of cases) {
+    const before = gw.requests.length;
+    const response = await gw.post({ stream: current.stream,
+      ...(current.requested ? { service_tier: current.requested } : {}) },
+    { path: current.chat ? '/v1/chat/completions' : '/v1/responses' });
+    assert.equal(response.status, current.fail ? 429 : 200);
+    const raw = await response.text();
+    for (const request of gw.requests.slice(before)) {
+      assert.equal(request.body.service_tier, current.requested);
+      assert.equal(request.body.reasoning.effort, 'xhigh');
+      if (!current.requested) assert.equal(Object.hasOwn(request.body, 'service_tier'), false);
+    }
+    if (current.retry) {
+      assert.equal(gw.requests.length - before, 2);
+      assert.notEqual(gw.requests[before].headers.authorization, gw.requests[before + 1].headers.authorization);
+    }
+    if (!current.fail && current.actual) assert.ok(raw.includes(`"service_tier":"${current.actual}"`), raw);
+    if (!current.fail && !current.actual) assert.equal(raw.includes('service_tier'), false);
+    const recent = await (await gw.get('/__gateway/recent')).json();
+    const record = recent.at(-1);
+    assert.equal(record.requestedServiceTier, current.requested || 'unspecified');
+    assert.equal(record.upstreamServiceTier, current.actual || 'unknown');
+    assert.equal(!!record.failed, !!current.fail);
+  }
+  assert.match(gw.output(), /→ POST \/v1\/responses[^\n]*requestedServiceTier=priority/);
+  assert.match(gw.output(), /← 流结束 completed[^\n]*requestedServiceTier=priority upstreamServiceTier=default/);
+  assert.match(gw.output(), /← 200 完成[^\n]*requestedServiceTier=fast upstreamServiceTier=priority/);
+  assert.match(gw.output(), /请求最终失败[^\n]*requestedServiceTier=fast upstreamServiceTier=unknown/);
+});
+
 test('isolated key pools reject overlapping, missing and invalid assignments', () => {
   for (const routing of [false, [], {}, { anthropic: [1], openai: [1] },
     { anthropic: [0], openai: [2] }, { anthropic: [1], openai: [3] },
