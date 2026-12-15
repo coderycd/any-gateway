@@ -47,6 +47,7 @@
     "anthropicMinAttemptMs": 30000,
     "anthropicRotateOnUnavailable": false,
     "preserveEncryptedHistory": true,
+    "sessionConcurrencyCrossPoolFailover": false,
     "networkMaxAttempts": 2,
     "rotateOnNetworkError": false,
     "channelMaxAttempts": 3,

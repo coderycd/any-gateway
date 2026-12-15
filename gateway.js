@@ -951,6 +951,8 @@ async function proxy(req, res, url) {
   let rateLimitFails = 0;
   let zombieFails = 0;
   let lastAttemptKeyId = null;
+  const triedKeyIds = new Set();
+  let failoverCandidate = null;
   const attemptLog = [];
   // A unary generation can take longer than the ordinary 60 s retry window.
   // This mode uses its bounded total deadline for both waiting and retries.
@@ -1045,7 +1047,7 @@ async function proxy(req, res, url) {
       return;
     }
     // Another in-flight response can set a server deadline during preflight or backoff.
-    if (rejectCoolingKey(attempts)) return;
+    if (!failoverCandidate && rejectCoolingKey(attempts)) return;
     attempts = attemptNo;
     const cooldownToken = modelAttemptToken(modelName);
 
@@ -1063,8 +1065,17 @@ async function proxy(req, res, url) {
       rotated = false;
     }
 
-    // 本轮用哪把 key：429 之后 cursor 已经挪走，这里自然换到下一把
-    const keyEntry = keys.pick(mkey(modelName), protectedKey?.id);
+    // 本轮用哪把 key：命中 session_concurrency_limit 跨池兜底时优先用临时候选，否则按主池策略选择
+    const activeFailover = failoverCandidate;
+    failoverCandidate = null;
+    const keyPoolForAttempt = activeFailover ? activeFailover.pool : keys;
+    const keyEntry = activeFailover ? activeFailover.entry : keys.pick(mkey(modelName), protectedKey?.id);
+    const isCrossPoolAttempt = !!(activeFailover && activeFailover.crossPool);
+    if (activeFailover && keyEntry) {
+      keyEntry.uses++;
+      keyEntry.lastUsedAt = Date.now();
+    }
+    if (keyEntry) triedKeyIds.add(keyEntry.id);
     if (keyEntry && lastAttemptKeyId && keyEntry.id !== lastAttemptKeyId) stats.keySwitches++;
     lastAttemptKeyId = keyEntry?.id || null;
 
@@ -1250,9 +1261,12 @@ async function proxy(req, res, url) {
       if (isAnth && adviceSession) retryLatency.observe(usageKeyFor(modelName), out.ttftMs);
       breakerRecordOk();
       modelCooldown.success(mkey(modelName), cooldownToken);
-      keys.reward(keyEntry, mkey(modelName));
-      if (recordsResponseRoute) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
-      if (isAnth) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
+      keyPoolForAttempt.reward(keyEntry, mkey(modelName));
+      // 跨池临时借用成功后不覆盖该会话的默认主 Key 绑定，下一轮仍优先回到各自的主 Key
+      if (!isCrossPoolAttempt) {
+        if (recordsResponseRoute) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
+        if (isAnth) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
+      }
       if (modelName !== modelName0) {
         log.warn(id, '本次请求由备用模型完成', { requested: modelName0, actual: modelName, attempts });
       }
@@ -1271,6 +1285,7 @@ async function proxy(req, res, url) {
         realModel: out.monitor && out.monitor.model ? out.monitor.model : undefined,
         think: summary.think,
         key: keyEntry ? keyEntry.label : undefined,
+        crossPoolFailover: isCrossPoolAttempt || undefined,
         firstMeaningful: out.monitor && out.monitor.firstMeaningfulType,
         keepaliveHeartbeats,
         upstreamHeadersMs: out.upstreamHeadersMs,
@@ -1291,9 +1306,12 @@ async function proxy(req, res, url) {
       stats.ok++;
       breakerRecordOk();
       modelCooldown.success(mkey(modelName), cooldownToken);
-      keys.reward(keyEntry, mkey(modelName));
-      if (recordsResponseRoute) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
-      if (isAnth) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
+      keyPoolForAttempt.reward(keyEntry, mkey(modelName));
+      // 跨池临时借用成功后不覆盖该会话的默认主 Key 绑定，下一轮仍优先回到各自的主 Key
+      if (!isCrossPoolAttempt) {
+        if (recordsResponseRoute) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
+        if (isAnth) sessions.remember(clientSession, sessionId, keyEntry ? keyEntry.id : callerKeyId);
+      }
       if (modelName !== modelName0) {
         log.warn(id, '本次请求由备用模型完成', { requested: modelName0, actual: modelName, attempts });
       }
@@ -1382,7 +1400,11 @@ async function proxy(req, res, url) {
 
     // Honor a server-specified wait even on the final upstream attempt.
     if (rateLimited && keyEntry && !noChannel) {
-      keys.penalize(keyEntry, channelFail ? 'channel' : 'rate-limit', mkey(modelName), out.retryAfterMs);
+      if (isCrossPoolAttempt) {
+        keyPoolForAttempt.penalize(keyEntry, channelFail ? 'channel' : 'rate-limit', mkey(modelName), out.retryAfterMs, { rotate: false });
+      } else {
+        keys.penalize(keyEntry, channelFail ? 'channel' : 'rate-limit', mkey(modelName), out.retryAfterMs);
+      }
     }
 
     const encrypted400 =
@@ -1443,10 +1465,17 @@ async function proxy(req, res, url) {
     const zombieExhausted = zombieFails >= zombieCap;
     // 渠道失败达到上限后停止本次重试；Claude 默认保持路由，不据此宣称已试遍账号。
     const channelExhausted = channelFail && channelFails >= cfg.retry.channelMaxAttempts;
+    const canSessionConcurrencyFailover =
+      !!out.sessionConcurrencyLimit &&
+      cfg.retry.sessionConcurrencyCrossPoolFailover === true;
+    const nextFailover = canSessionConcurrencyFailover
+      ? keyPools.nextFailover(keys, mkey(modelName), triedKeyIds)
+      : null;
+    if (nextFailover && attempts >= maxAttempts) maxAttempts = attempts + 1;
     const rateCap = Math.max(1, Number(cfg.retry.rateLimitMaxAttempts) || 2);
-    const rateExhausted = rateLimitFails >= rateCap;
+    const rateExhausted = !nextFailover && rateLimitFails >= rateCap;
     const timeExhausted = retryBudget.remaining() <= 0;
-    const keysExhausted = !preserveRoute && rateLimited && !noChannel && keys.rotatable && keys.coolingLeft(mkey(modelName)) > 0;
+    const keysExhausted = !preserveRoute && !nextFailover && rateLimited && !noChannel && keys.rotatable && keys.coolingLeft(mkey(modelName)) > 0;
     if (channelExhausted && modelName) {
       const cdMs = forcedModel || preserveRoute ? 0 : modelCooldown.fail(mkey(modelName), cooldownToken, {
         errorOrigin: out.errorOrigin,
@@ -1500,14 +1529,17 @@ async function proxy(req, res, url) {
       return;
     }
 
-    const baseBackoff = channelFail && !keepUnavailableRoute && !preserveRoute && out.retryAfterMs == null
+    const switchingToFreshKey = !!nextFailover;
+    const baseBackoff = switchingToFreshKey
       ? Math.min(backoffMs(attempts), cfg.retry.channelDelayMs || 400)
-      : backoffMs(attempts, out.retryAfterMs);
-    // 渠道并发会话上限时略拉长退避，等待并行请求释放槽位（受 maxDelayMs 与 Retry-After 约束）
-    const concurrencyFloor = out.sessionConcurrencyLimit && out.retryAfterMs == null
+      : channelFail && !keepUnavailableRoute && !preserveRoute && out.retryAfterMs == null
+        ? Math.min(backoffMs(attempts), cfg.retry.channelDelayMs || 400)
+        : backoffMs(attempts, out.retryAfterMs);
+    // 渠道并发会话上限时略拉长退避，等待并行请求释放槽位；切到全新备用 Key 时直接短等重试
+    const concurrencyFloor = out.sessionConcurrencyLimit && !switchingToFreshKey && out.retryAfterMs == null
       ? Math.min(cfg.retry.maxDelayMs, Math.round(cfg.retry.baseDelayMs * 3))
       : 0;
-    const delay = Math.max(baseBackoff, concurrencyFloor, keyCoolingLeft());
+    const delay = Math.max(baseBackoff, concurrencyFloor, switchingToFreshKey ? 0 : keyCoolingLeft());
     if (Date.now() + delay + minimumRetryMsFor(modelName) >= deadlineAt) {
       log.warn(id, '请求剩余时间不足以完成等待和重试，返回本次失败', {
         ...retryBudget.fields(), ...failureFields(out), waitMs: delay, minimumMs: minimumRetryMsFor(modelName), attempts,
@@ -1550,7 +1582,7 @@ async function proxy(req, res, url) {
     if (noChannel) probeCache.set(modelName, { ok: false, status: out.status || 0, at: Date.now() });
     if (rateLimited) {
       if (out.errorStatus === 429 && isRateLimit(out)) stats.retry429++;
-      const label = keepUnavailableRoute ? 'Claude 上游暂不可用，保持路由重试' : preserveRoute
+      const label = keepUnavailableRoute ? 'Claude 上游暂不可用，保持路由重试' : preserveRoute && !nextFailover
         ? '加密或引用历史绑定上游，保持原 key 和会话等待恢复'
         : noChannel
         ? '本次上游渠道请求失败，按网关配置重试'
@@ -1564,8 +1596,21 @@ async function proxy(req, res, url) {
       });
     }
 
-    // 可轮换时优先试池内下一把可用 key。
-    if (!preserveRoute && !keepUnavailableRoute && rateLimited && keyEntry) {
+    // 仅在 session_concurrency_limit 且开启跨池兜底时，按序切到尚未尝试的备用 Key，保持原会话不变。
+    if (nextFailover) {
+      failoverCandidate = nextFailover;
+      log.warn(id, nextFailover.crossPool
+        ? '渠道并发会话受限，临时跨池切换 API Key 重试'
+        : '渠道并发会话受限，切换同池备用 API Key 重试', {
+        from: keyEntry ? keyEntry.label : undefined,
+        to: nextFailover.entry.label,
+        fromPool: keyProtocol,
+        crossPoolFailover: nextFailover.crossPool || undefined,
+        model: modelName,
+        session: short(sessionId),
+        preserveRoute: preserveRoute || undefined,
+      });
+    } else if (!preserveRoute && !keepUnavailableRoute && rateLimited && keyEntry) {
       const modelKey = mkey(modelName);
       if (noChannel) {
         const next = keys.rotateAway(keyEntry);
@@ -1604,10 +1649,10 @@ async function proxy(req, res, url) {
 
     // 只有"换号可能有用"的失败才换会话；纯网络/TLS 故障换号没用，只会拖慢。
     // Claude 大上下文换号 = 缓存全失效、重新 prefill，只会更慢，所以僵尸不换号。
-    // 同 key 遇到 session_concurrency_limit 时不新开会话槽位，等待原并行请求释放即可。
+    // 同 key 遇到 session_concurrency_limit 或启用并发限流切 Key 时保持原会话 ID，避免新建槽位并保护续聊上下文。
     const willSwitchKey = !preserveRoute && !keepUnavailableRoute && keys.rotatable &&
       !!keyEntry && keys.entries[keys.cursor]?.id !== keyEntry.id;
-    const rotateUseful = (rateLimited && !(out.sessionConcurrencyLimit && !willSwitchKey)) ||
+    const rotateUseful = (rateLimited && !(out.sessionConcurrencyLimit && (!willSwitchKey || !!nextFailover))) ||
       (out.kind === 'stream-timeout' && !isAnth);
     rotated =
       sessionTransport && !preserveRoute && !keepUnavailableRoute && cfg.retry.rotateSession && (rotateUseful || (out.kind === 'network' && cfg.retry.rotateOnNetworkError));
@@ -2731,6 +2776,7 @@ if (cfg._meta.args.check) {
         keyPool: keys.size ? `${keys.size} 把 (${keys.labels().join(', ')})` : '(空)',
         keyRouting: cfg.upstream.keyRouting,
         clientKeyRouting: cfg.upstream.clientKeyRouting,
+        sessionConcurrencyCrossPoolFailover: cfg.retry.sessionConcurrencyCrossPoolFailover,
         antigravityApiKey: cfg.upstream.antigravityApiKey ? keyPools.forProtocol('antigravity').labels()[0] : '(未填写)',
         proxy: cfg.upstream.resolvedProxy || '直连',
         streamIdleTimeoutMs: cfg.timeout.idleMs,
@@ -2782,7 +2828,8 @@ server.listen(cfg.listen.port, cfg.listen.host, () => {
       `  API Key: ${
         keyPools.isolated
           ? `按路由隔离：Claude ${cfg.upstream.keyRouting.anthropic.join(',') || '(未分配)'} 号，OpenAI ${cfg.upstream.keyRouting.openai.join(',') || '(未分配)'} 号` +
-            (cfg.upstream.keyRouting.antigravity ? `，Antigravity ${cfg.upstream.keyRouting.antigravity.join(',') || '(未分配)'} 号` : '') + '；不跨池借用'
+            (cfg.upstream.keyRouting.antigravity ? `，Antigravity ${cfg.upstream.keyRouting.antigravity.join(',') || '(未分配)'} 号` : '') +
+            (cfg.retry.sessionConcurrencyCrossPoolFailover ? '；仅在 session_concurrency_limit 时允许临时跨池借用' : '；不跨池借用')
           : keys.size > 1
           ? `${keys.size} 把轮换 (${keys.labels().join(', ')})，纯文本 429 可换 key，加密历史保持原绑定`
           : cfg.upstream.apiKey

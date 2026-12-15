@@ -1760,3 +1760,184 @@ test('session_concurrency_limit on a single-key pool keeps session with extended
   assert.notEqual(gw.requests[3].headers['session-id'], 'client-session');
   assert.equal(gw.requests[3].headers['thread-id'], gw.requests[3].headers['session-id']);
 });
+
+test('session_concurrency_limit cross-pool failover only triggers on concurrency limit, uses extra keys, and returns to primary key next turn', async (t) => {
+  const concurrencyError = {
+    code: 'session_concurrency_limit',
+    type: 'new_api_error',
+    message: 'Channel concurrent session limit reached, please retry later',
+  };
+  let mode = 'normal';
+  const gw = await fixture(t, (res, req) => {
+    const auth = req.headers.authorization;
+    if (mode === 'normal') {
+      if (req.path === '/v1/messages') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', model: req.body.model, content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 5, output_tokens: 2 } }));
+      }
+      if (/^\/v1beta\/models\//.test(req.path)) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] }));
+      }
+      return success(res, req.body);
+    }
+    if (mode === 'ordinary-429') return jsonError(res, rateError, 429);
+    if (mode === 'bad-502') {
+      return jsonError(res, { message: 'openai_error', type: 'bad_response_status_code', code: 'bad_response_status_code' }, 502);
+    }
+    if (mode === 'only-4th-ok') {
+      if (auth !== 'Bearer sk-fourth-key') return jsonError(res, concurrencyError, 429);
+      return success(res, req.body);
+    }
+    if (mode === 'all-limited') return jsonError(res, concurrencyError, 429);
+    return success(res, req.body);
+  }, {
+    upstream: {
+      apiKeys: ['sk-bad-key', 'sk-good-key', 'sk-third-key', 'sk-fourth-key'],
+      keyRouting: { anthropic: [1], openai: [2], antigravity: [3] },
+      streamify: false,
+    },
+    retry: {
+      maxAttempts: 3,
+      rateLimitMaxAttempts: 2,
+      sessionConcurrencyCrossPoolFailover: true,
+      baseDelayMs: 10,
+      channelDelayMs: 20,
+      maxDelayMs: 200,
+      jitterRatio: 0,
+    },
+  });
+
+  // 1) Normal requests strictly stay on their own primary keys: Claude=1, OpenAI=2, Antigravity=3.
+  const rClaude = await gw.post({ model: 'claude-fable-5-2', max_tokens: 8, messages: [{ role: 'user', content: 'hi' }] }, { path: '/v1/messages' });
+  assert.equal(rClaude.status, 200);
+  await rClaude.text();
+  const rOpenAI = await gw.post({ model: MODEL }, { headers: { 'session-id': 'sess-normal' } });
+  assert.equal(rOpenAI.status, 200);
+  await rOpenAI.text();
+  const rAntigravity = await gw.post({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }, {
+    path: '/v1beta/models/gemini-4-neon:generateContent',
+    headers: { 'user-agent': 'Antigravity/1.0' },
+  });
+  assert.equal(rAntigravity.status, 200);
+  await rAntigravity.text();
+  assert.deepEqual(gw.requests.slice(0, 3).map((r) => r.headers.authorization), [
+    'Bearer sk-bad-key',
+    'Bearer sk-good-key',
+    'Bearer sk-third-key',
+  ]);
+
+  // 2) Ordinary TPM 429 and 502 bad_response_status_code must NOT borrow keys across pools.
+  mode = 'ordinary-429';
+  const before429 = gw.requests.length;
+  const r429 = await gw.post({ model: MODEL });
+  assert.equal(r429.status, 429);
+  await r429.text();
+  assert.ok(gw.requests.slice(before429).every((r) => r.headers.authorization === 'Bearer sk-good-key'));
+
+  mode = 'bad-502';
+  const before502 = gw.requests.length;
+  const r502 = await gw.post({ model: MODEL });
+  assert.equal(r502.status, 502);
+  await r502.text();
+  assert.ok(gw.requests.slice(before502).every((r) => r.headers.authorization === 'Bearer sk-good-key'));
+
+  // 3) session_concurrency_limit tries 2 -> 1 -> 3 -> 4 (even beyond rateLimitMaxAttempts=2 and maxAttempts=3) keeping session-id.
+  mode = 'only-4th-ok';
+  const beforeFailover = gw.requests.length;
+  const rFailover = await gw.post({ model: MODEL, prompt_cache_key: 'sess-keep' }, { headers: { 'session-id': 'sess-keep' } });
+  assert.equal(rFailover.status, 200);
+  await rFailover.text();
+  const failoverReqs = gw.requests.slice(beforeFailover);
+  assert.deepEqual(failoverReqs.map((r) => r.headers.authorization), [
+    'Bearer sk-good-key',
+    'Bearer sk-bad-key',
+    'Bearer sk-third-key',
+    'Bearer sk-fourth-key',
+  ]);
+  assert.ok(failoverReqs.every((r) => r.headers['session-id'] === 'sess-keep'));
+  assert.match(gw.output(), /crossPoolFailover=true/);
+
+  // 4) Next unrestricted OpenAI request returns to its primary key (#2).
+  mode = 'normal';
+  const beforeBack = gw.requests.length;
+  const rBack = await gw.post({ model: MODEL }, { headers: { 'session-id': 'sess-keep' } });
+  assert.equal(rBack.status, 200);
+  await rBack.text();
+  assert.equal(gw.requests[beforeBack].headers.authorization, 'Bearer sk-good-key');
+
+  // 5) When all keys hit session_concurrency_limit, stops cleanly after trying every key once and returns 429.
+  mode = 'all-limited';
+  const beforeAll = gw.requests.length;
+  const rAll = await gw.post({ model: MODEL }, { headers: { 'session-id': 'sess-all' } });
+  assert.equal(rAll.status, 429);
+  await rAll.text();
+  assert.deepEqual(gw.requests.slice(beforeAll).map((r) => r.headers.authorization), [
+    'Bearer sk-good-key',
+    'Bearer sk-bad-key',
+    'Bearer sk-third-key',
+    'Bearer sk-fourth-key',
+  ]);
+});
+
+test('encrypted history continuation fails over across pools on session_concurrency_limit without breaking primary affinity', async (t) => {
+  const concurrencyError = {
+    code: 'session_concurrency_limit',
+    type: 'new_api_error',
+    message: 'Channel concurrent session limit reached, please retry later',
+  };
+  let limitKey2 = false;
+  const gw = await fixture(t, (res, req) => {
+    if (limitKey2 && req.headers.authorization === 'Bearer sk-good-key') {
+      return jsonError(res, concurrencyError, 429);
+    }
+    return success(res, req.body);
+  }, {
+    upstream: {
+      apiKeys: ['sk-bad-key', 'sk-good-key', 'sk-third-key'],
+      keyRouting: { anthropic: [1], openai: [2], antigravity: [3] },
+    },
+    retry: {
+      maxAttempts: 6,
+      rateLimitMaxAttempts: 2,
+      preserveEncryptedHistory: true,
+      sessionConcurrencyCrossPoolFailover: true,
+      baseDelayMs: 10,
+      channelDelayMs: 20,
+      maxDelayMs: 200,
+      jitterRatio: 0,
+    },
+  });
+
+  const headers = { 'session-id': 'encrypted-session-1' };
+  const encryptedBody = {
+    model: MODEL,
+    input: [{ type: 'reasoning', encrypted_content: 'opaque-blob', summary: [] }],
+  };
+
+  // Turn 1: establishes affinity to OpenAI primary key (#2).
+  const turn1 = await gw.post({ model: MODEL }, { headers });
+  assert.equal(turn1.status, 200);
+  await turn1.text();
+  assert.equal(gw.requests[0].headers.authorization, 'Bearer sk-good-key');
+
+  // Turn 2: encrypted continuation hits session_concurrency_limit on #2 -> fails over to #1 keeping the same session.
+  limitKey2 = true;
+  const turn2 = await gw.post(encryptedBody, { headers });
+  assert.equal(turn2.status, 200);
+  await turn2.text();
+  assert.deepEqual(gw.requests.slice(1, 3).map((r) => r.headers.authorization), [
+    'Bearer sk-good-key',
+    'Bearer sk-bad-key',
+  ]);
+  assert.equal(gw.requests[1].headers['session-id'], 'encrypted-session-1');
+  assert.equal(gw.requests[2].headers['session-id'], 'encrypted-session-1');
+
+  // Turn 3: once #2 is no longer limited, encrypted continuation returns to primary key #2 directly (Option A).
+  limitKey2 = false;
+  const turn3 = await gw.post(encryptedBody, { headers });
+  assert.equal(turn3.status, 200);
+  await turn3.text();
+  assert.equal(gw.requests[3].headers.authorization, 'Bearer sk-good-key');
+  assert.equal(gw.requests[3].headers['session-id'], 'encrypted-session-1');
+});

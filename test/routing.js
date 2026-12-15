@@ -207,3 +207,33 @@ test('Gemini native SSE recognizes content, completion, tools, blocking and usag
   feed(blocked, { promptFeedback: { blockReason: 'SAFETY' } });
   assert.ok(blocked.hasMeaningful && !blocked.truncated);
 });
+
+test('createKeyPools nextFailover visits in-pool, cross-pool, and extra apiKeys while respecting cooldowns', () => {
+  const pools = createKeyPools(
+    ['key-1', 'key-2', 'key-3', 'key-4'],
+    { anthropic: [1], openai: [2], antigravity: [3] }
+  );
+  const openaiPool = pools.forProtocol('openai');
+  const antigravityPool = pools.forProtocol('antigravity');
+  const k2 = openaiPool.pick('gpt-6.1-sol');
+  const k3 = antigravityPool.pick('gpt-6.1-sol');
+  assert.equal(k2.key, 'key-2');
+  assert.equal(k3.key, 'key-3');
+
+  // Put key-3 on an explicit Retry-After cooldown; failover should skip it.
+  antigravityPool.penalize(k3, 'rate-limit', 'gpt-6.1-sol', 30000, { rotate: false });
+  assert.equal(antigravityPool.cursor, 0);
+
+  const tried = new Set([k2.id]);
+  const first = pools.nextFailover(openaiPool, 'gpt-6.1-sol', tried);
+  assert.equal(first.entry.key, 'key-1');
+  assert.equal(first.crossPool, true);
+  tried.add(first.entry.id);
+
+  const second = pools.nextFailover(openaiPool, 'gpt-6.1-sol', tried);
+  assert.equal(second.entry.key, 'key-4');
+  assert.equal(second.crossPool, true);
+  tried.add(second.entry.id);
+
+  assert.equal(pools.nextFailover(openaiPool, 'gpt-6.1-sol', tried), null);
+});

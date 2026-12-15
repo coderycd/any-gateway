@@ -438,6 +438,7 @@ node gateway.js --keys sk-aaa,sk-bbb
 - 两个数组必须都配置；序号重复、越界或跨池共用会拒绝启动。空数组表示未分配，请求返回 `503 client_key_pool_empty`，不会透传客户端 key 作为兜底。
 - `/__gateway/health` 和 `/__gateway/stats` 返回 `keyRouting`，各 key 的 `protocol` 标明所属池；`--check` 和启动日志也显示分配。
 - 已有 Codex 加密历史优先沿用原 key。原 key 已移出 Codex 池时，网关用当前池中的一把 key 携带原会话和密文请求上游。上游接受后才更新绑定。若返回 `invalid_encrypted_content`，可恢复原 key 分配后重试。
+- 需要“平时严格隔离、仅在 `session_concurrency_limit` 时临时借用其他 Key”时，可开启 `retry.sessionConcurrencyCrossPoolFailover=true`。无限制及非并发限流错误仍按 `keyRouting` 隔离；命中 `session_concurrency_limit` 时按 `apiKeys` 顺序依次尝试其他可用 Key（含后续追加进 `apiKeys` 的额外备用 Key），保持原会话 ID 不变且不改写后续请求的默认主 Key 绑定。
 - 环境变量、`--key` 和 `--keys` 会影响最终 key 顺序；改动后用 `--check` 核对序号。
 
 ### Antigravity 客户端
@@ -933,6 +934,7 @@ DNS 或网络不通，同上，优先查代理。
 | `retry.anthropicMinAttemptMs` | 30000 | Claude 重试所需的最低剩余时间；结合至少 3 个近期样本的有界中位数，不足时保留当前错误 |
 | `retry.anthropicRotateOnUnavailable` | false | Claude 普通 Service Unavailable 是否触发 key / 会话切换；默认保留路由，真实配额限流仍按原策略处理 |
 | `retry.preserveEncryptedHistory` | true | reasoning、加密压缩摘要及服务器端历史引用保留会话并优先沿用原 key，原 key 移出池时尝试池内替代 key |
+| `retry.sessionConcurrencyCrossPoolFailover` | false | 仅在命中 `session_concurrency_limit` 时允许本次请求临时跨池借用其他可用 Key（含额外 `apiKeys`），保持原会话不改写默认主 Key 绑定 |
 | `retry.networkMaxAttempts` | 2 | 网络层故障（DNS/TLS/连接被拒）单独限次，换号救不了网络 |
 | `retry.rotateOnNetworkError` | false | 网络故障是否也换会话 ID |
 | `retry.channelMaxAttempts` | 3 | 本次请求的渠道失败尝试上限；保持原路由时不代表换了多个账号 |
