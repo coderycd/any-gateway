@@ -13,6 +13,7 @@ const { assemble, collectAnthropicMessage } = require('../lib/assemble');
 const { SSEMonitor } = require('../lib/sse');
 const { clientTimeoutMs, requestDeadline, RequestBudgetStore } = require('../lib/request-budget');
 const { deepMerge } = require('../lib/config');
+const { listen } = require('./helpers/listen');
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const event = (type, data = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
@@ -174,11 +175,31 @@ test('monitor separates message_start from content arrival and timestamps termin
   assert.ok(monitor.terminalAt >= monitor.firstContentAt);
 });
 
-async function listen(server) {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  return server.address().port;
-}
+test('Responses metadata stays buffered until output or a terminal event arrives', () => {
+  const monitor = new SSEMonitor();
+  for (const [type, data] of [
+    ['response.created', { response: { id: 'resp_metadata', status: 'in_progress' } }],
+    ['response.output_item.added', { item: { type: 'message', content: [] } }],
+    ['response.content_part.added', { part: { type: 'output_text', text: '' } }],
+    ['response.reasoning_summary_part.added', { part: { text: '' } }],
+    ['response.output_text.delta', { delta: '' }],
+  ]) monitor.feed(Buffer.from(event(type, data)));
+  assert.equal(monitor.hasMeaningful, false);
+  assert.equal(monitor.firstContentAt, null);
+  monitor.feed(Buffer.from(event('response.output_text.delta', { delta: 'answer' })));
+  assert.equal(monitor.firstMeaningfulType, 'response.output_text.delta');
+  assert.ok(monitor.firstContentAt);
+
+  const tool = new SSEMonitor();
+  tool.feed(Buffer.from(event('response.output_item.added', { item: { type: 'function_call', id: 'call_1', name: 'shell', arguments: '' } })));
+  assert.equal(tool.hasMeaningful, true);
+  const failed = new SSEMonitor();
+  failed.feed(Buffer.from(event('response.failed', { response: { status: 'failed', error: { code: 'rate_limit_exceeded', message: 'limited' } } })));
+  assert.equal(failed.terminalType, 'response.failed');
+  assert.equal(failed.truncated, false);
+  assert.equal(failed.done, true);
+  assert.equal(failed.error.code, 'rate_limit_exceeded');
+});
 
 async function fixture(t, handler, override = {}) {
   let requests = 0;

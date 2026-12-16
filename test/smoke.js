@@ -13,6 +13,7 @@ const path = require('path');
 const http = require('http');
 
 const { startMock } = require('./mock-upstream');
+const { listen } = require('./helpers/listen');
 
 const GATEWAY = path.join(__dirname, '..', 'gateway.js');
 const C = {
@@ -42,14 +43,11 @@ function assert(name, cond, detail) {
   else bad(name, detail);
 }
 
-function freePort() {
-  return new Promise((resolve) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const p = srv.address().port;
-      srv.close(() => resolve(p));
-    });
-  });
+async function freePort() {
+  const srv = net.createServer();
+  const port = await listen(srv);
+  await new Promise((resolve) => srv.close(resolve));
+  return port;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

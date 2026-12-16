@@ -463,6 +463,7 @@ node gateway.js --keys sk-aaa,sk-bbb
 - `/__gateway/health` 和 `/__gateway/stats` 返回 `keyRouting`，各 key 的 `protocol` 标明所属池；`--check` 和启动日志也显示分配。
 - 已有 Codex 加密历史优先沿用原 key。原 key 已移出 Codex 池时，网关用当前池中的一把 key 携带原会话和密文请求上游。上游接受后才更新绑定。若返回 `invalid_encrypted_content`，可恢复原 key 分配后重试。
 - 需要“平时严格隔离、仅在 `session_concurrency_limit` 时临时借用其他 Key”时，可开启 `retry.sessionConcurrencyCrossPoolFailover=true`。无限制及非并发限流错误仍按 `keyRouting` 隔离；命中 `session_concurrency_limit` 时按 `apiKeys` 顺序依次尝试其他可用 Key（含后续追加进 `apiKeys` 的额外备用 Key），保持原会话 ID 不变且不改写后续请求的默认主 Key 绑定。
+- 有未尝试的备用 Key 时，`retry.sessionConcurrencyRecoveryMs` 默认提供一次 120 秒恢复窗口，从首次并发失败开始计时，后续失败不续期。日志标记 `retryBudgetScope=session-concurrency-recovery`，客户端总截止时间仍优先；设为 0 关闭。`retry.sessionConcurrencyMinAttemptMs` 默认要求重试前至少剩余 30 秒首字等待时间，不足时保留当前上游错误。
 - 环境变量、`--key` 和 `--keys` 会影响最终 key 顺序；改动后用 `--check` 核对序号。
 
 ### Antigravity 客户端
@@ -821,32 +822,36 @@ Codex 的**自定义工具**（freeform，如 `apply_patch` / 裸文本入参的
 经常是**直接把 SSE 连接关掉**，既不回错误事件，也不发终止事件。
 
 网关以前把"连接结束"一律记成 `completed`，所以日志看起来一切正常，客户端却拿到半截内容。
-现在按有没有终止事件分开记：
+现在区分成功结束、上游明确失败和缺少终止事件的断流：
 
 | `terminal=` | 日志 | 含义 |
 |---|---|---|
 | `response.completed` / `response.incomplete` / `message_stop` / `[DONE]` | `← 流结束 completed` | 真的说完了 |
-| 空（并带 `lastEvent=`） | `← 流结束 truncated` + `ERROR 上游中途断流` | 上游没说说完就断了 |
+| `response.failed` | `← 流结束 failed` | 上游明确失败，保留原错误，原失败事件只转发一次 |
+| 空，但已收到错误事件 | `← 流结束 failed` | 上游明确报错；需要时补失败终止事件，保留原错误码 |
+| 空且没有错误事件（并带 `lastEvent=`） | `← 流结束 truncated` + `ERROR 上游中途断流` | 上游没有给出终止事件就结束了传输 |
 
 断流的日志会把"断在哪一步"和"能不能重试"说清楚：
 
 ```
 ERROR 上游中途断流：没发终止事件就关连接，客户端看到的就是"输出一半就断了"
-      events=7 lastEvent=response.output_item.added outputTokens=0 dur=53.2s
-      upstreamError=...rate_limit_exceeded...
-      cause=上游在推流途中回了错误事件（多为区域 token 限额），此时内容已经推给客户端，重试会重复输出
-      do=已向客户端补发失败事件（response.failed / error），本轮会被判为失败，直接重试即可
+      events=7 lastEvent=response.output_text.delta dur=53.2s
+      cause=未收到终止事件且传输已结束；仅凭断流无法确认限流或渠道故障
+      do=已向客户端补发失败事件（response.failed / error）
 ```
 
 **为什么不能自动重试**：内容已经推给客户端了，重发会让用户看到重复的输出。
-所以网关改成**补一个失败事件**（OpenAI 路径 `response.failed`，Claude 路径 `event: error`），
-让客户端把这轮判为失败并允许你重试。
+缺少失败终止事件时，网关补一个失败事件（OpenAI 路径 `response.failed`，Claude 路径 `event: error`）。
+上游已经发出的 `response.failed` 不重复补发。请求历史保留 `failed=true`、`upstreamError`、`errorStatus` 和真实 `upstreamHttpStatus`；HTTP 200 只表示已建立连接，不代表生成成功。
+
+OpenAI Responses 的空 `response.output_item.added` / `response.content_part.added` 等元数据会继续在有界前缀中缓冲，直到正文、思考、工具载荷或终止事件到达。
+仅元数据阶段遇到错误仍可按原历史绑定与重试预算处理；已转发有效输出后保留这轮输出并报告失败。
 
 这一步很关键：以前半截输出被当成"完整回答"收下，客户端会把残缺的 reasoning 条目
 写进会话历史，下一轮再发上来就变成 `400 invalid_encrypted_content` —— 于是"断流"
 变成"这个会话彻底用不了"。补失败事件之后，这一环就断了。
 
-如果上游报了错却不肯关连接（挂在那里），网关等 2 秒就主动断开，不会让你干等 5 分钟的空闲超时。
+上游 `response.failed` 到达时立即结束本轮。只报错误而不提供终止事件或关闭连接时，保留 2 秒宽限后结束失败的流。
 
 ### `400 invalid_encrypted_content` 到底是谁的错
 
@@ -960,6 +965,8 @@ DNS 或网络不通，同上，优先查代理。
 | `retry.anthropicRotateOnUnavailable` | false | Claude 普通 Service Unavailable 是否触发 key / 会话切换；默认保留路由，真实配额限流仍按原策略处理 |
 | `retry.preserveEncryptedHistory` | true | reasoning、加密压缩摘要及服务器端历史引用保留会话并优先沿用原 key，原 key 移出池时尝试池内替代 key |
 | `retry.sessionConcurrencyCrossPoolFailover` | false | 仅在命中 `session_concurrency_limit` 时允许本次请求临时跨池借用其他可用 Key（含额外 `apiKeys`），保持原会话不改写默认主 Key 绑定 |
+| `retry.sessionConcurrencyRecoveryMs` | 120000 | 并发失败且有未尝试的备用 Key 时开启一次固定恢复窗口；不续期，受客户端截止时间约束；0 关闭 |
+| `retry.sessionConcurrencyMinAttemptMs` | 30000 | 切到备用 Key 前至少保留的首字等待时间；不足时保留当前上游错误 |
 | `retry.networkMaxAttempts` | 2 | 网络层故障（DNS/TLS/连接被拒）单独限次，换号救不了网络 |
 | `retry.rotateOnNetworkError` | false | 网络故障是否也换会话 ID |
 | `retry.channelMaxAttempts` | 3 | 本次请求的渠道失败尝试上限；保持原路由时不代表换了多个账号 |
@@ -1048,6 +1055,7 @@ DNS 或网络不通，同上，优先查代理。
 - `cachedInputTokens` / `uncachedInputTokens`：上游用量报告中的缓存拆分；`0` 表示报告了零命中，字段缺失表示没有报告。
 - `previousContextTokens`：前一次响应回报的上下文规模，不能当作本次请求的精确估算。
 - `upstreamHeadersMs` / `attemptMs` / `afterHeadersMs`：等待响应头、尝试总耗时、拿到头后等待首个有效事件的耗时，帮助区分等待阶段。
+- `previousUpstreamHttpStatus` / `previousUpstreamErrorStatus` / `previousUpstreamErrorCode` / `previousUpstreamError`：后续网关超时或连接故障发生前，本次请求收到的最近一次真实上游失败。保留当前失败的状态与来源，同时提供前因。
 
 缓存输入仍计入 TPM。缓存可以减少 prefill 开销，保持前缀及路由有助于缓存复用，
 但缓存无法解除令牌限额。网关只记录上游数据，不根据请求字节数猜测或强制修改模型压缩阈值。
@@ -1056,7 +1064,7 @@ DNS 或网络不通，同上，优先查代理。
 
 `maxElapsedMs=60000` 限制失败后的自动重试；首次请求仍保留 120 秒首个有效事件超时。
 因此第一次请求在 88 秒后报限流会直接失败，成功生成也可以超过 60 秒。
-`firstMeaningful=response.output_item.added` 不一定是正文首字。
+空 `response.output_item.added` 不触发推流；带工具身份或实际内容的 item 仍可触发，所以 `firstMeaningful=response.output_item.added` 不一定是正文首字。
 `textChars=0`、`customToolChars>0`、`terminal=response.completed` 表示成功的工具调用回合。
 
 Codex 可以发出与主对话不同的内部模型请求。排查时应对照完整会话 ID 和 Codex 日志，

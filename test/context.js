@@ -9,6 +9,7 @@ const path = require('node:path');
 const { once } = require('node:events');
 const { spawn } = require('node:child_process');
 const { deepMerge } = require('../lib/config');
+const { listen } = require('./helpers/listen');
 const { ModelContextCatalog, metadataWindow, anthropicSessionId } = require('../lib/context');
 const T = require('../lib/transform');
 
@@ -86,12 +87,6 @@ test('Claude Code conversation IDs remain distinct from user identity and upstre
 
 function event(res, type, data) {
   res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-}
-
-async function listen(server) {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  return server.address().port;
 }
 
 async function fixture(t, override = {}) {

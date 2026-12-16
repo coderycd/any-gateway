@@ -10,6 +10,7 @@ const { once } = require('node:events');
 const { spawn } = require('node:child_process');
 const { deepMerge } = require('../lib/config');
 const { createKeyPools } = require('../lib/keys');
+const { listen } = require('./helpers/listen');
 
 const { AT_BASE, streamAlias } = require('../lib/upstream-name');
 const GATEWAY = path.resolve(__dirname, '..', 'gateway.js');
@@ -47,12 +48,6 @@ function success(res, body, usage = { input_tokens: 123, output_tokens: 2 }, hea
     usage,
   } });
   res.end();
-}
-
-async function listen(server) {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  return server.address().port;
 }
 
 async function fixture(t, handle, override = {}) {
@@ -268,6 +263,120 @@ test('default service tier fills only missing OpenAI generation fields and survi
     }
   }
   assert.match(gw.output(), /→ POST \/v1\/responses[^\n]*requestedServiceTier=priority serviceTierSource=gateway-default/);
+});
+
+test('metadata-only Responses can retry without forwarding the rejected prefix', async (t) => {
+  const gw = await fixture(t, (res, req, requests) => {
+    if (requests.length > 1) return success(res, req.body);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    event(res, 'response.created', { response: { id: 'resp_rejected', status: 'in_progress' } });
+    event(res, 'response.output_item.added', { item: { type: 'message', content: [] } });
+    event(res, 'response.content_part.added', { part: { type: 'output_text', text: '' } });
+    const timer = setTimeout(() => { event(res, 'response.failed', { response: { status: 'failed', error: rateError } }); res.end(); }, 40);
+    t.after(() => clearTimeout(timer));
+  });
+  const response = await gw.post();
+  assert.equal(response.status, 200);
+  const raw = await response.text();
+  assert.match(raw, /resp_ok/);
+  assert.doesNotMatch(raw, /resp_rejected|rate_limit_exceeded|response.failed/);
+  assert.equal(gw.requests.length, 2);
+});
+
+test('terminal stream failures preserve their error and are reported once without replay', async (t) => {
+  const gw = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    event(res, 'response.created', { response: { id: 'resp_partial', status: 'in_progress' } });
+    event(res, 'response.output_text.delta', { delta: 'partial answer' });
+    const timer = setTimeout(() => event(res, 'response.failed', { response: { id: 'resp_partial', status: 'failed', error: rateError } }), 40);
+    t.after(() => clearTimeout(timer));
+    // Leave HTTP open: a terminal failure must finish without waiting for the 2s error grace.
+  });
+  const response = await gw.post();
+  assert.equal(response.status, 200);
+  const raw = await response.text();
+  const events = raw.split('\n\n').flatMap(block => {
+    const data = block.split('\n').find(line => line.startsWith('data: '));
+    return data ? [JSON.parse(data.slice(6))] : [];
+  });
+  assert.equal(events.filter(e => e.type === 'response.failed').length, 1);
+  assert.doesNotMatch(raw, /stream_truncated/);
+  assert.match(raw, /partial answer/);
+  assert.equal(gw.requests.length, 1);
+  const recent = await (await gw.get('/__gateway/recent')).json();
+  assert.equal(recent[0].failed, true);
+  assert.equal(recent[0].status, 200);
+  assert.equal(recent[0].errorStatus, 429);
+  assert.equal(recent[0].upstreamError.code, 'rate_limit_exceeded');
+  const stats = await gw.stats();
+  assert.equal(stats.ok, 0);
+  assert.equal(stats.failed, 1);
+  assert.equal(stats.truncated, 0);
+  assert.match(gw.output(), /← 流结束 failed/);
+});
+
+test('a nonterminal stream error receives one failure terminal with the original error', async (t) => {
+  const gw = await fixture(t, (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    event(res, 'response.output_text.delta', { delta: 'partial' });
+    const timer = setTimeout(() => { event(res, 'error', { error: rateError }); res.end(); }, 30);
+    t.after(() => clearTimeout(timer));
+  });
+  const raw = await (await gw.post()).text();
+  assert.equal((raw.match(/event: response.failed/g) || []).length, 1);
+  assert.doesNotMatch(raw, /stream_truncated/);
+  assert.match(raw, /rate_limit_exceeded/);
+  assert.equal(gw.requests.length, 1);
+});
+
+const concurrencyRecovery = { retry: { maxElapsedMs: 150, sessionConcurrencyCrossPoolFailover: true,
+  sessionConcurrencyRecoveryMs: 400, sessionConcurrencyMinAttemptMs: 40,
+  baseDelayMs: 10, channelDelayMs: 10, maxDelayMs: 10, jitterRatio: 0 } };
+const concurrencyError = { code: 'session_concurrency_limit', type: 'new_api_error', message: 'Channel concurrent session limit reached' };
+
+test('slow concurrency rejection leaves a fixed recovery window for the fresh key', async (t) => {
+  const gw = await fixture(t, (res, req, requests) => {
+    const timer = setTimeout(() => requests.length === 1 ? jsonError(res, concurrencyError, 429) : success(res, req.body),
+      requests.length === 1 ? 100 : 200);
+    t.after(() => clearTimeout(timer));
+  }, concurrencyRecovery);
+  const response = await gw.post({ input: [{ type: 'reasoning', encrypted_content: 'opaque', summary: [] }] });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /resp_ok/);
+  assert.equal(gw.requests.length, 2);
+  assert.notEqual(gw.requests[0].headers.authorization, gw.requests[1].headers.authorization);
+  assert.equal(gw.requests[0].headers.session_id, gw.requests[1].headers.session_id);
+  assert.match(gw.output(), /retryBudgetScope=session-concurrency-recovery/);
+});
+
+test('insufficient fresh-key time returns the original concurrency rejection', async (t) => {
+  const gw = await fixture(t, (res) => {
+    const timer = setTimeout(() => jsonError(res, concurrencyError, 429), 80);
+    t.after(() => clearTimeout(timer));
+  }, { retry: { ...concurrencyRecovery.retry, maxElapsedMs: 160, sessionConcurrencyRecoveryMs: 0, sessionConcurrencyMinAttemptMs: 150 } });
+  const response = await gw.post();
+  assert.equal(response.status, 429);
+  assert.match(await response.text(), /session_concurrency_limit/);
+  assert.equal(gw.requests.length, 1);
+});
+
+test('concurrency recovery respects the client deadline and retains the preceding HTTP rejection', async (t) => {
+  const gw = await fixture(t, (res, req, requests) => {
+    if (requests.length !== 1) return;
+    const timer = setTimeout(() => jsonError(res, concurrencyError, 429), 60);
+    t.after(() => clearTimeout(timer));
+  }, { retry: { ...concurrencyRecovery.retry, sessionConcurrencyMinAttemptMs: 0 }, timeout: { clientGraceMs: 10 } });
+  const began = Date.now();
+  const response = await gw.post({}, { headers: { 'x-stainless-timeout': '0.3' } });
+  assert.equal(response.status, 504);
+  const raw = await response.text();
+  assert.ok(Date.now() - began < 1500);
+  assert.equal(gw.requests.length, 2);
+  assert.match(raw, /previousUpstreamHttpStatus/);
+  const recent = await (await gw.get('/__gateway/recent')).json();
+  assert.equal(recent[0].previousUpstreamHttpStatus, 429);
+  assert.equal(recent[0].previousUpstreamErrorCode, 'session_concurrency_limit');
+  assert.equal(recent[0].upstreamHttpStatus, null);
 });
 
 test('isolated key pools reject overlapping, missing and invalid assignments', () => {

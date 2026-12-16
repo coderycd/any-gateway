@@ -974,7 +974,8 @@ async function proxy(req, res, url) {
   // This mode uses its bounded total deadline for both waiting and retries.
   const retryBudgetMs = geminiBridge ? cfg.gemini.timeoutMs : Math.max(0, Number(cfg.retry.maxElapsedMs) || 0);
   const retryBudget = new RetryBudget({ startedAt, maxElapsedMs: retryBudgetMs,
-    networkRecoveryMs: cfg.retry.networkRecoveryMs, deadlineAt });
+    networkRecoveryMs: cfg.retry.networkRecoveryMs,
+    sessionConcurrencyRecoveryMs: cfg.retry.sessionConcurrencyRecoveryMs, deadlineAt });
   policy.retryBudget = retryBudget;
   const minimumRetryMsFor = (model) => {
     if (!isAnth) return 0;
@@ -1257,6 +1258,16 @@ async function proxy(req, res, url) {
       out.noRetry = Date.now() >= deadlineAt;
       out.permanentError = failure.permanent || out.noRetry;
       out.retryAfterMs = failure.retryAfterMs;
+      if (out.errorOrigin === 'upstream' && out.errorStatus >= 400) {
+        policy.lastUpstreamFailure = {
+          previousUpstreamHttpStatus: out.upstreamHttpStatus,
+          previousUpstreamErrorStatus: out.errorStatus,
+          previousUpstreamErrorCode: out.upstreamError?.code,
+          previousUpstreamError: summarizeErrorText(out.upstreamError?.message || out.errorText),
+        };
+      } else if (policy.lastUpstreamFailure) {
+        Object.assign(out, policy.lastUpstreamFailure);
+      }
     }
 
     const responseContext = { id, attempts, attemptLog, startedAt, summary, sessionId, clientSession,
@@ -1488,6 +1499,11 @@ async function proxy(req, res, url) {
     const nextFailover = canSessionConcurrencyFailover
       ? keyPools.nextFailover(keys, mkey(modelName), triedKeyIds)
       : null;
+    if (nextFailover && retryBudget.noteConcurrencyFailure()) {
+      log.warn(id, '渠道并发受限，为备用 Key 开启一次固定恢复窗口', {
+        ...retryBudget.fields(), from: keyEntry?.label, to: nextFailover.entry.label,
+      });
+    }
     if (nextFailover && attempts >= maxAttempts) maxAttempts = attempts + 1;
     const rateCap = Math.max(1, Number(cfg.retry.rateLimitMaxAttempts) || 2);
     const rateExhausted = !nextFailover && rateLimitFails >= rateCap;
@@ -1547,6 +1563,8 @@ async function proxy(req, res, url) {
     }
 
     const switchingToFreshKey = !!nextFailover;
+    const minimumRetryMs = Math.max(minimumRetryMsFor(modelName), nextFailover
+      ? Math.min(cfg.retry.sessionConcurrencyMinAttemptMs, isAnth ? cfg.timeout.anthropicFirstEventMs : cfg.timeout.firstEventMs) : 0);
     const baseBackoff = switchingToFreshKey
       ? Math.min(backoffMs(attempts), cfg.retry.channelDelayMs || 400)
       : channelFail && !keepUnavailableRoute && !preserveRoute && out.retryAfterMs == null
@@ -1557,9 +1575,9 @@ async function proxy(req, res, url) {
       ? Math.min(cfg.retry.maxDelayMs, Math.round(cfg.retry.baseDelayMs * 3))
       : 0;
     const delay = Math.max(baseBackoff, concurrencyFloor, switchingToFreshKey ? 0 : keyCoolingLeft());
-    if (Date.now() + delay + minimumRetryMsFor(modelName) >= deadlineAt) {
+    if (Date.now() + delay + minimumRetryMs >= deadlineAt) {
       log.warn(id, '请求剩余时间不足以完成等待和重试，返回本次失败', {
-        ...retryBudget.fields(), ...failureFields(out), waitMs: delay, minimumMs: minimumRetryMsFor(modelName), attempts,
+        ...retryBudget.fields(), ...failureFields(out), waitMs: delay, minimumMs: minimumRetryMs, attempts,
       });
       stats.total++;
       stats.failed++;
@@ -1577,10 +1595,10 @@ async function proxy(req, res, url) {
       finishFail(res, out, { id, attempts, attemptLog, startedAt, summary, sessionId, clientSession, dumpReq, isAnth });
       return;
     }
-    const minimumRetryMs = minimumRetryMsFor(modelName);
     const remainingRetryMs = retryBudget.remaining() - delay;
     if (remainingRetryMs < minimumRetryMs) {
-      log.warn(id, '剩余重试时间不足以等待 Claude 首字，返回当前上游错误', {
+      log.warn(id, nextFailover ? '剩余重试时间不足以等待备用 Key 首字，保留当前上游错误'
+        : '剩余重试时间不足以等待 Claude 首字，返回当前上游错误', {
         ...retryBudget.fields(), ...failureFields(out),
         remainingMs: Math.max(0, Math.round(remainingRetryMs)),
         minimumMs: Math.round(minimumRetryMs),
@@ -1720,6 +1738,10 @@ function failureFields(out) {
     keyPool: out.keyProtocol,
     key: out.keyLabel,
     upstreamErrorCode: out.upstreamError?.code,
+    previousUpstreamHttpStatus: out.previousUpstreamHttpStatus,
+    previousUpstreamErrorStatus: out.previousUpstreamErrorStatus,
+    previousUpstreamErrorCode: out.previousUpstreamErrorCode,
+    previousUpstreamError: out.previousUpstreamError,
     routingHint: out.routingHint,
     upstreamBodyBytes: out.upstreamBodyBytes,
     upstreamContentType: out.upstreamContentType,
@@ -1811,13 +1833,13 @@ function pipeStream(res, out, ctx) {
    * 直接 res.end() 的话，客户端只看到流停了 —— Codex 会把这半截输出当成完整回答，
    * 还会把残缺的 reasoning 条目写进会话历史，下一轮再发上来就变成 400 invalid_encrypted_content。
    */
-  const notifyTruncated = (detail) => {
+  const notifyFailure = (detail, upstreamError, errorStatus = 502) => {
     if (res.writableEnded) return;
     const path = String((ctx.summary && ctx.summary.path) || '');
     try {
       if (ctx.isAnth) {
         res.write(
-          `event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: detail } })}\n\n`
+          `event: error\ndata: ${JSON.stringify({ type: 'error', error: upstreamError || { type: 'api_error', message: detail } })}\n\n`
         );
       } else if (/\/responses(\/|$)/.test(path)) {
         res.write(
@@ -1826,20 +1848,20 @@ function pipeStream(res, out, ctx) {
             response: {
               id: (monitor && monitor.responseId) || 'resp_gateway_truncated',
               status: 'failed',
-              error: { code: 'stream_truncated', message: detail },
+              error: upstreamError || { code: 'stream_truncated', message: detail },
             },
           })}\n\n`
         );
       } else if (ctx.isGemini) {
         res.write(
-          `data: ${JSON.stringify(G.errorPayload(502, detail, {
+          `data: ${JSON.stringify(G.errorPayload(errorStatus, upstreamError ? JSON.stringify({ error: upstreamError }) : detail, {
             errorOrigin: 'upstream',
             upstreamHttpStatus: out.status || 200,
             statusOrigin: 'gateway-protocol-adaptation',
           }))}\n\n`
         );
       } else {
-        res.write(`data: ${JSON.stringify({ error: { type: 'stream_truncated', message: detail } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ error: upstreamError || { type: 'stream_truncated', message: detail } })}\n\n`);
       }
     } catch {
       /* 客户端已经走了就算了 */
@@ -1860,13 +1882,26 @@ function pipeStream(res, out, ctx) {
     // 断流：连接结束了，但上游始终没发终止事件（response.completed / message_stop）。
     // 这跟"正常结束"是两回事，不能混着记 —— 之前一律记成 completed，所以日志看起来一切正常，
     // 而 Codex 那边是"输出一半就断了"。
-    const truncated = reason !== 'client-closed' && monitor.truncated;
-    if (reason !== 'client-closed' && !truncated && !monitor.error) {
+    const upstreamFailed = !!(monitor.error || monitor.failedEvent);
+    const upstreamFailure = upstreamFailed ? classifyFailure({ status: out.status || 200, headers: out.headers, monitor }) : null;
+    const failed = reason !== 'client-closed' && (upstreamFailed || monitor.truncated);
+    const truncated = failed && !upstreamFailed && monitor.truncated;
+    const streamFailureFields = failed ? {
+      failed: true,
+      errorOrigin: upstreamFailed ? 'upstream' : streamEndReason === 'idle-timeout' ? 'gateway' : transportError ? 'transport' : 'upstream',
+      upstreamHttpStatus: out.status || 200,
+      errorStatus: upstreamFailure?.status || 502,
+      statusOrigin: upstreamFailure?.statusOrigin || 'gateway-protocol-adaptation',
+      upstreamError: upstreamFailure?.error || undefined,
+      upstreamErrorCode: upstreamFailure?.error?.code,
+      error: upstreamFailure ? summarizeErrorText(upstreamFailure.text) : '上游流结束但没有终止事件',
+    } : {};
+    if (reason !== 'client-closed' && !failed) {
       requestBudgets.success(requestPolicies.get(res)?.entry);
     }
-    if (truncated) {
-      reason = 'truncated';
-      stats.truncated++;
+    if (failed) {
+      reason = upstreamFailed ? 'failed' : 'truncated';
+      if (truncated) stats.truncated++;
       // 这条流在推流前已经算过 ok，这里纠正过来
       if (stats.ok > 0) stats.ok--;
       stats.failed++;
@@ -1887,7 +1922,12 @@ function pipeStream(res, out, ctx) {
 
     // 断流优先判：这种情况下"没有正文/没有工具"都是结果，不是原因，
     // 落到下面的压缩/思考分支只会把原因说偏。
-    if (truncated) {
+    if (failed && upstreamFailed) {
+      log.error(ctx.id, '上游明确返回失败事件，保留原错误', {
+        ...streamFailureFields, terminal: monitor.terminalType, events: s.events,
+        streamEndReason: 'upstream-error-event', dur: `${(dur / 1000).toFixed(1)}s`,
+      });
+    } else if (truncated) {
       log.error(ctx.id, '上游中途断流：没发终止事件就关连接，客户端看到的就是"输出一半就断了"', {
         events: s.events,
         lastEvent: s.lastEvent,
@@ -1945,9 +1985,10 @@ function pipeStream(res, out, ctx) {
     log.info(ctx.id, `← 流结束 ${reason}`, Object.assign({}, s, {
       ...ctx.modelRoute,
       ...serviceTierFields(ctx, s.serviceTier),
+      ...streamFailureFields,
       ...out.transport,
       transportPhase: reason === 'client-closed' ? 'client-closed'
-        : truncated || monitor.error ? 'stream-failed' : 'completed',
+        : failed ? 'stream-failed' : 'completed',
       firstContentMs: monitor.firstContentAt ? monitor.firstContentAt - out.sentAt : undefined,
       terminalMs: monitor.terminalAt ? monitor.terminalAt - out.sentAt : undefined,
       terminalToFinishMs: monitor.terminalAt ? Date.now() - monitor.terminalAt : undefined,
@@ -1955,7 +1996,7 @@ function pipeStream(res, out, ctx) {
       dur: `${(dur / 1000).toFixed(1)}s`,
       ttft: out.ttftMs != null ? `${(out.ttftMs / 1000).toFixed(2)}s` : '-',
       session: short(ctx.sessionId),
-      streamEndReason: truncated ? streamEndReason : undefined,
+      streamEndReason: failed ? upstreamFailed ? 'upstream-error-event' : streamEndReason : undefined,
       lastUpstreamDataAgoMs: Date.now() - lastUpstreamDataAt,
       streamIdleTimeoutMs: cfg.timeout.idleMs,
       ...usageFields,
@@ -1964,6 +2005,7 @@ function pipeStream(res, out, ctx) {
     record({
       ...ctx.modelRoute,
       ...serviceTierFields(ctx, s.serviceTier),
+      ...streamFailureFields,
       id: ctx.id,
       at: new Date().toISOString(),
       path: ctx.summary.path,
@@ -1993,7 +2035,11 @@ function pipeStream(res, out, ctx) {
       const detail = midStreamError
         ? `上游在输出途中报错：${summarizeErrorText(JSON.stringify(midStreamError))}`
         : `上游在输出途中断开（已收到 ${s.events} 个事件，没有终止事件）`;
-      notifyTruncated(publicText(detail));
+      notifyFailure(publicText(detail));
+    } else if (failed && monitor.terminalType !== 'response.failed' &&
+        !(ctx.isAnth && monitor.failedEvent?.type === 'error')) {
+      notifyFailure(publicText(upstreamFailure?.error?.message || '上游在输出途中返回失败事件'),
+        upstreamFailure?.error, upstreamFailure?.status || 502);
     } else if (!res.writableEnded) {
       res.end();
     }
@@ -2044,11 +2090,11 @@ function pipeStream(res, out, ctx) {
     // 这时内容已经发了一半，整包重试会让客户端看到重复内容，只能把这轮判为失败。
     if (!midStreamError && monitor.error) {
       midStreamError = monitor.error;
-      log.warn(ctx.id, '上游在推流途中回了错误事件，这轮大概率要断', {
+      log.warn(ctx.id, '上游在推流途中返回失败事件', {
         msg: summarizeErrorText(JSON.stringify(midStreamError)),
       });
       // 上游已经明确报错；若不关连接，结束这条失败的流。
-      errorGraceTimer = setTimeout(() => {
+      if (monitor.terminalType !== 'response.failed') errorGraceTimer = setTimeout(() => {
         log.warn(ctx.id, '上游报错后连接仍未关闭，主动断开', { grace: '2s' });
         try {
           up.destroy();
@@ -2369,6 +2415,10 @@ function finishFail(res, out, ctx) {
     error: summarizeErrorText(out.errorText),
     upstreamHttpStatus: out.upstreamHttpStatus ?? null,
     upstreamError: out.upstreamError || undefined,
+    previousUpstreamHttpStatus: out.previousUpstreamHttpStatus,
+    previousUpstreamErrorStatus: out.previousUpstreamErrorStatus,
+    previousUpstreamErrorCode: out.previousUpstreamErrorCode,
+    previousUpstreamError: out.previousUpstreamError,
     statusOrigin: headers['x-gateway-status-origin'],
     ...history,
     session: ctx.sessionId,
@@ -2843,6 +2893,7 @@ server.listen(cfg.listen.port, cfg.listen.host, () => {
     retryBudget: `${cfg.retry.maxElapsedMs}ms`,
     localProtectionOrigin: 'gateway-config',
     networkRecovery: `${cfg.retry.networkRecoveryMs}ms`,
+    sessionConcurrencyRecovery: `${cfg.retry.sessionConcurrencyRecoveryMs}ms`,
     preserveEncryptedHistory: cfg.retry.preserveEncryptedHistory,
     firstEvent: `${cfg.timeout.firstEventMs}ms`,
     anthropicFirstEvent: `${cfg.timeout.anthropicFirstEventMs}ms`,

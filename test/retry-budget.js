@@ -172,6 +172,23 @@ test('recovery obeys hard deadlines, can be disabled, and preserves unlimited se
   }
 });
 
+test('concurrency recovery is fixed, independent of later failures and bounded by the client deadline', () => {
+  const b = new RetryBudget({ startedAt: 0, maxElapsedMs: 60000, networkRecoveryMs: 60000,
+    sessionConcurrencyRecoveryMs: 120000, deadlineAt: 200000 });
+  assert.equal(b.noteConcurrencyFailure(32000), true);
+  assert.equal(b.remaining(32000), 120000);
+  assert.equal(b.fields(32000).retryBudgetScope, 'session-concurrency-recovery');
+  assert.equal(b.noteConcurrencyFailure(100000), false);
+  assert.equal(b.remaining(100000), 52000);
+  assert.equal(b.remaining(152000), 0);
+  const capped = new RetryBudget({ startedAt: 0, maxElapsedMs: 60000, sessionConcurrencyRecoveryMs: 120000, deadlineAt: 70000 });
+  capped.noteConcurrencyFailure(32000);
+  assert.equal(capped.remaining(32000), 38000);
+  const disabled = new RetryBudget({ startedAt: 0, maxElapsedMs: 60000, sessionConcurrencyRecoveryMs: 0 });
+  assert.equal(disabled.noteConcurrencyFailure(32000), false);
+  assert.equal(disabled.remaining(32000), 28000);
+});
+
 test('latency requires three samples, resists one outlier and caps estimates', () => {
   const w = new LatencyWindow();
   w.observe('chat', 77441, 0);
