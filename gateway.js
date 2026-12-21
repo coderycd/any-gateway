@@ -35,6 +35,7 @@ const { ModelCooldown } = require('./lib/model-cooldown');
 const R = require('./lib/routing');
 const G = require('./lib/gemini');
 const { SSEMonitor } = require('./lib/sse');
+const { notifyDesktop } = require('./lib/notify');
 
 const cfg = loadConfig();
 const log = new Logger(cfg);
@@ -276,6 +277,16 @@ function networkAttemptLimit() {
   return Math.min(cfg.retry.maxAttempts, Math.max(1, cfg.retry.networkMaxAttempts));
 }
 
+const PRE_SEND_PHASES = new Set(['agent-queue', 'connecting', 'proxy-connect', 'tls-handshake']);
+
+// 连接/代理隧道/TLS 握手阶段失败时，尚未向远端发送任何 HTTP 请求字节。
+function isPreSendNetworkFailure(out) {
+  return out?.kind === 'network' &&
+    out.upstreamHttpStatus == null &&
+    out.transport?.requestSentMs == null &&
+    PRE_SEND_PHASES.has(out.transport?.transportPhase);
+}
+
 function isTLSFailure(text) {
   return /SSL alert|sslv3 alert|EPROTO|handshake failure|CERT_|UNABLE_TO_VERIFY/i.test(text || '');
 }
@@ -320,19 +331,24 @@ function adviseSessionSize(id, info) {
   adviseSeen.set(key, { at: now, hard: adv.hard });
   if (adviseSeen.size > 512) adviseSeen.delete(adviseSeen.keys().next().value);
 
-  log.warn(id, `${adv.head} → ${adv.hard ? '建议先 /compact 或新建会话' : '可按需 /compact'}`, {
+  log.warn(id, `${adv.head} → ${adv.hard ? '建议先 /compact 或新建会话' : '可按需 /compact 或新建会话'}`, {
     upstreamModel: info.model,
     modelSource: info.modelSource,
-    contextWindow: adv.contextWindow,
+    contextWindow: adv.contextWindow || 'unknown',
     contextWindowSource: info.contextWindowSource,
     contextPercent: adv.contextPercent,
+    tokenWarnThreshold: adv.tokenWarnThreshold,
     ctxSource: 'upstream',
     why: adv.reasons.join(' / '),
     messages: adv.messages || undefined,
     ctxTokens: adv.ctxTokens || undefined,
-    do: 'Claude Code 可 /compact；以随后请求的实际 input/cache token 核对压缩效果',
+    do: '可按需 /compact 或新建会话；不压缩将继续正常转发',
     cause: adv.cacheNote || undefined,
   });
+  if (a.desktopNotify === true) {
+    const modelLabel = info.model || '当前模型';
+    notifyDesktop('Any Gateway 长会话提醒', `${modelLabel}：${adv.head}，可按需 /compact 或新建会话（不压缩将继续正常转发）`);
+  }
 }
 
 function priorUsage(adviceKey, model, store = lastUsage) {
@@ -962,6 +978,7 @@ async function proxy(req, res, url) {
   let rotateReason = '';
   let stripUsed = 0;
   let lastFail = null;
+  let upstreamRequestSent = false;
   let networkFails = 0;
   let channelFails = 0;
   let rateLimitFails = 0;
@@ -970,6 +987,14 @@ async function proxy(req, res, url) {
   const triedKeyIds = new Set();
   let failoverCandidate = null;
   const attemptLog = [];
+  const firstEventTimeoutMs = geminiBridge ? cfg.gemini.timeoutMs
+    : isAnth ? cfg.timeout.anthropicFirstEventMs
+    : isGemini ? cfg.timeout.geminiFirstEventMs
+    : cfg.timeout.firstEventMs;
+  const headersTimeoutMs = geminiBridge ? cfg.gemini.timeoutMs
+    : isAnth ? cfg.timeout.anthropicHeadersMs
+    : isGemini ? cfg.timeout.geminiHeadersMs
+    : cfg.timeout.headersMs;
   // A unary generation can take longer than the ordinary 60 s retry window.
   // This mode uses its bounded total deadline for both waiting and retries.
   const retryBudgetMs = geminiBridge ? cfg.gemini.timeoutMs : Math.max(0, Number(cfg.retry.maxElapsedMs) || 0);
@@ -1053,7 +1078,7 @@ async function proxy(req, res, url) {
       return;
     }
     const retryTimeLeftMs = retryBudget.remaining();
-    if (attemptNo > 1 && lastFail && (retryTimeLeftMs <= 0 || retryTimeLeftMs < minimumMs)) {
+    if (attemptNo > 1 && lastFail && (retryTimeLeftMs <= 0 || (upstreamRequestSent && retryTimeLeftMs < minimumMs))) {
       log.warn(id, '剩余重试时间不足以等待 Claude 首字，返回当前上游错误', {
         ...retryBudget.fields(), ...failureFields(lastFail),
         remainingMs: Math.max(0, Math.round(retryTimeLeftMs)), minimumMs: Math.round(minimumMs), errorStatus: lastFail.errorStatus, attempts,
@@ -1149,9 +1174,12 @@ async function proxy(req, res, url) {
       });
     }
     stats.attempts++;
-    // Once a request has failed, later attempts must fit the remaining retry
-    // budget. The first attempt retains the model's normal prefill timeout.
-    const remainingMs = Math.max(1, attempts > 1 ? retryBudget.remaining(sentAt) : deadlineAt - sentAt);
+    // Once an HTTP request has been transmitted upstream, later attempts must fit
+    // the remaining retry budget. If earlier attempts failed before sending any
+    // request bytes (e.g. proxy/TLS handshake reset), the next attempt is still
+    // the first real transmission and retains its normal prefill timeout
+    // (still bounded by deadlineAt).
+    const remainingMs = Math.max(1, upstreamRequestSent ? retryBudget.remaining(sentAt) : deadlineAt - sentAt);
 
     const out = await attempt({
       cfg: geminiBridge ? { ...cfg, timeout: { ...cfg.timeout, collectMs: cfg.gemini.timeoutMs } } : cfg,
@@ -1163,8 +1191,8 @@ async function proxy(req, res, url) {
       sentAt,
       log,
       clientRes: res,
-      firstEventMs: Math.min(remainingMs, geminiBridge ? cfg.gemini.timeoutMs : isAnth ? cfg.timeout.anthropicFirstEventMs : cfg.timeout.firstEventMs),
-      headersMs: Math.min(remainingMs, geminiBridge ? cfg.gemini.timeoutMs : isAnth ? cfg.timeout.anthropicHeadersMs : cfg.timeout.headersMs),
+      firstEventMs: Math.min(remainingMs, firstEventTimeoutMs),
+      headersMs: Math.min(remainingMs, headersTimeoutMs),
       deadlineAt,
     });
     out.rateLimitInfo = rateLimitInfo(out.headers);
@@ -1383,6 +1411,7 @@ async function proxy(req, res, url) {
 
     // ---- 失败：先看能不能走 400 加密块剥离
     lastFail = out;
+    if (!isPreSendNetworkFailure(out)) upstreamRequestSent = true;
     retryBudget.noteFailure(out.kind, attempts);
     requestBudgets.failure(budgetEntry, out);
     const errText = out.errorText || '';
@@ -1564,7 +1593,7 @@ async function proxy(req, res, url) {
 
     const switchingToFreshKey = !!nextFailover;
     const minimumRetryMs = Math.max(minimumRetryMsFor(modelName), nextFailover
-      ? Math.min(cfg.retry.sessionConcurrencyMinAttemptMs, isAnth ? cfg.timeout.anthropicFirstEventMs : cfg.timeout.firstEventMs) : 0);
+      ? Math.min(cfg.retry.sessionConcurrencyMinAttemptMs, firstEventTimeoutMs) : 0);
     const baseBackoff = switchingToFreshKey
       ? Math.min(backoffMs(attempts), cfg.retry.channelDelayMs || 400)
       : channelFail && !keepUnavailableRoute && !preserveRoute && out.retryAfterMs == null
@@ -1596,7 +1625,7 @@ async function proxy(req, res, url) {
       return;
     }
     const remainingRetryMs = retryBudget.remaining() - delay;
-    if (remainingRetryMs < minimumRetryMs) {
+    if (upstreamRequestSent && remainingRetryMs < minimumRetryMs) {
       log.warn(id, nextFailover ? '剩余重试时间不足以等待备用 Key 首字，保留当前上游错误'
         : '剩余重试时间不足以等待 Claude 首字，返回当前上游错误', {
         ...retryBudget.fields(), ...failureFields(out),
@@ -2537,6 +2566,7 @@ function admin(req, res, url) {
       anthropicFallback: T.forcedModel(cfg, true) ? [] : cfg.model.anthropicFallback || [],
       anthropicPreflightEnabled: !T.forcedModel(cfg, true) && cfg.preflight.enabled === true,
       contextAdvice: { contextRatio: cfg.advise.contextRatio, hardContextRatio: cfg.advise.hardContextRatio,
+        tokenWarnThreshold: cfg.advise.tokenWarnThreshold, desktopNotify: cfg.advise.desktopNotify,
         unknownWindow: 'no-capacity-warning', usageSource: 'current-upstream-response' },
       contextWindows: modelContexts.snapshot(),
       uptimeSec: Math.round((Date.now() - stats.startedAt) / 1000),
@@ -2598,6 +2628,8 @@ function admin(req, res, url) {
         firstEventMs: cfg.timeout.firstEventMs,
         anthropicFirstEventMs: cfg.timeout.anthropicFirstEventMs,
         anthropicHeadersMs: cfg.timeout.anthropicHeadersMs,
+        geminiFirstEventMs: cfg.timeout.geminiFirstEventMs,
+        geminiHeadersMs: cfg.timeout.geminiHeadersMs,
         idleMs: cfg.timeout.idleMs,
         keepAliveDrainMs: cfg.http.keepAliveDrainMs,
         stripEncryptedOn400: cfg.compact.stripEncryptedOn400,
@@ -2862,6 +2894,8 @@ if (cfg._meta.args.check) {
         sessionConcurrencyCrossPoolFailover: cfg.retry.sessionConcurrencyCrossPoolFailover,
         antigravityApiKey: cfg.upstream.antigravityApiKey ? keyPools.forProtocol('antigravity').labels()[0] : '(未填写)',
         proxy: cfg.upstream.resolvedProxy || '直连',
+        geminiHeadersMs: cfg.timeout.geminiHeadersMs,
+        geminiFirstEventMs: cfg.timeout.geminiFirstEventMs,
         streamIdleTimeoutMs: cfg.timeout.idleMs,
         modelCooldownMs: modelCooldown.baseMs,
         respectRetryAfter: cfg.retry.respectRetryAfter,
@@ -2897,6 +2931,7 @@ server.listen(cfg.listen.port, cfg.listen.host, () => {
     preserveEncryptedHistory: cfg.retry.preserveEncryptedHistory,
     firstEvent: `${cfg.timeout.firstEventMs}ms`,
     anthropicFirstEvent: `${cfg.timeout.anthropicFirstEventMs}ms`,
+    geminiFirstEvent: `${cfg.timeout.geminiFirstEventMs}ms`,
     streamIdleTimeout: cfg.timeout.idleMs > 0 ? `${cfg.timeout.idleMs}ms` : 'disabled',
     keys: keys.size > 1 ? `${keys.size} 把 (${keys.labels().join(', ')})` : keys.labels()[0] || '透传客户端',
     keyRouting: cfg.upstream.keyRouting,

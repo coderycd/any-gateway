@@ -76,6 +76,8 @@
     "firstEventMs": 120000,
     "anthropicHeadersMs": 300000,
     "anthropicFirstEventMs": 300000,
+    "geminiHeadersMs": 600000,
+    "geminiFirstEventMs": 600000,
     "idleMs": 300000,
     "collectMs": 600000,
     "auxiliaryMs": 120000,
@@ -95,6 +97,8 @@
     "enabled": true,
     "contextRatio": 0.8,
     "hardContextRatio": 0.95,
+    "tokenWarnThreshold": 0,
+    "desktopNotify": false,
     "repeatMs": 120000
   },
   "preflight": {

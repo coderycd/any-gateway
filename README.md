@@ -509,7 +509,7 @@ CC Switch 4.0.47 获取 Gemini 原生模型时只识别 `models[].name` 中的 `
 
 上游 `streamGenerateContent` 已修复时，应将 `gemini.antigravityStreamViaGenerate` 设为 `false`（默认值），并重启网关。请求会保留 `streamGenerateContent?alt=sse`，在正文、思考或工具分片到达时开始转发，无需等待整段生成完成。
 
-原生流式默认开启延迟心跳保活（`gemini.streamHeartbeatDelayMs: 15000`，`0` 为禁用）：上游在 15 秒内返回首字或错误时完全透传；若大上下文思考导致等待超过 15 秒，网关会提前返回 `200 text/event-stream` 并按 `heartbeatMs` 发送 `data: {}` 防止客户端在 60 秒断开，待上游首字到达后无缝切回原生分片流式转发。此外，流式收到协议终止事件后会按 `http.keepAliveDrainMs`（默认 `1500ms`）短暂排空尾部分块结束符以复用 keep-alive 连接，减少重复 TLS 握手。
+原生流式默认开启延迟心跳保活（`gemini.streamHeartbeatDelayMs: 15000`，`0` 为禁用）：上游在 15 秒内返回首字或错误时完全透传；若大上下文思考导致等待超过 15 秒，网关会提前返回 `200 text/event-stream` 并按 `heartbeatMs` 发送 `data: {}` 防止客户端在 60 秒断开，待上游首字到达后无缝切回原生分片流式转发。原生接口的响应头与首字等待独立使用 `timeout.geminiHeadersMs` / `timeout.geminiFirstEventMs`（默认均为 `600000` 毫秒），不再被通用的 120 秒 `timeout.firstEventMs` 提前掐断。此外，流式收到协议终止事件后会按 `http.keepAliveDrainMs`（默认 `1500ms`）短暂排空尾部分块结束符以复用 keep-alive 连接，减少重复 TLS 握手。
 
 仅当已确认同一模型的 `generateContent` 能生成，而 `streamGenerateContent` 空流或长期无响应时，可在顶层启用 Antigravity 的非流式上游兼容：
 
@@ -595,6 +595,7 @@ npm install
 
 - 超过 `timeout.firstEventMs`（默认 120000）还没拿到第一个 token 事件 → 断开上游、换会话、重试
 - Claude 协议单独用 `timeout.anthropicFirstEventMs`（默认 300000）：大上下文 prefill 常见 60~120s 首字，卡 120s 会误杀本该成功的请求
+- Gemini 原生协议单独用 `timeout.geminiHeadersMs` / `timeout.geminiFirstEventMs`（默认 600000）：与延迟 SSE 心跳保活配合，避免大上下文思考/prefill 在 120s~300s 被提前掐断
 - Claude 的僵尸重试只给 `retry.anthropicZombieMaxAttempts`（默认 1）次，且**不换会话**——换号会让 12 万字符的上下文缓存全失效，重来一次只会更慢
 - 流已经开始推给客户端后，`timeout.idleMs`（默认 300000）内没有新数据 → 断开（此时不能再重试，否则会重复内容）。设为 `0` 可禁用此空闲计时，持续等待上游；上游断开、返回错误或客户端取消仍会正常结束请求。
 - 修改配置后需重启生效。`/__gateway/health` 的 `streamIdleTimeoutMs` 为 `0` 表示运行中的进程已禁用空闲计时；启动日志也会显示 `streamIdleTimeout=disabled`。这不会取消开始推流前的响应头/首事件超时，或非流式收集的总预算。
@@ -716,7 +717,9 @@ INFO 压缩效果已确认，上游实际输入已下降 beforeTokens=345526 aft
 如果**首次尝试发生连接故障**（如 `socket hang up`），另提供一次 `retry.networkRecoveryMs`
 恢复窗口（默认从失败起 60 秒），与原重试截止时间取较晚值。后续失败不续期；HTTP 502/429
 以及网关主动超时不会开启该窗口。设置为 `0` 可关闭；`maxElapsedMs=0` 仍表示内部重试不限时。
-例如首次等待 155 秒后断连，默认还有最多 60 秒用于退避和下一次首事件等待，
+若先前的网络故障发生在发送 HTTP 请求字节之前（`agent-queue`、`connecting`、`proxy-connect`、`tls-handshake` 阶段，如代理 TLS 握手重置），
+下一次重试仍是发往上游的首次真实请求，在重试窗口与客户端/请求总截止时间允许的前提下保留该协议完整的首字与响应头超时，不会被 60 秒 `networkRecoveryMs` 截短。
+若请求已发出后再断连，例如首次等待 155 秒后断连，默认还有最多 60 秒用于退避和下一次首事件等待，
 而不是因为原 60 秒预算已过就直接放弃。客户端截止时间、辅助请求时限和同请求共享预算始终优先，
 网络尝试次数、熔断和已开始输出后不重放的限制也继续生效。成功推流后不受内部重试窗口中断。
 重试至少要保留 `retry.anthropicMinAttemptMs`（默认 30 秒）；
@@ -984,6 +987,8 @@ DNS 或网络不通，同上，优先查代理。
 | `timeout.firstEventMs` | 120000 | OpenAI 协议的首字超时 |
 | `timeout.anthropicHeadersMs` | 300000 | Claude 协议等响应头的超时（2.8MB 请求体常要 160~200s） |
 | `timeout.anthropicFirstEventMs` | 300000 | Claude 协议的首字超时（大上下文更宽容） |
+| `timeout.geminiHeadersMs` | 600000 | Gemini 原生接口等响应头的超时 |
+| `timeout.geminiFirstEventMs` | 600000 | Gemini 原生流式的首字超时（配合延迟 SSE 心跳保活） |
 | `retry.anthropicZombieMaxAttempts` | 1 | Claude 僵尸请求最多重试几次（不换号） |
 | `timeout.idleMs` | 300000 | 推流/响应收集的空闲超时；0 禁用空闲检查，非流式收集仍受总预算约束 |
 | `compact.stripEncryptedOn400` | false | 显式开启后才允许在 400 时剥离无效块并重试；默认保留上游原始错误与历史 |
@@ -996,6 +1001,8 @@ DNS 或网络不通，同上，优先查代理。
 | `advise.enabled` | true | 本次上游用量的模型容量提醒开关 |
 | `advise.contextRatio` | 0.8 | 本次输入占已确认模型窗口的提醒比例 |
 | `advise.hardContextRatio` | 0.95 | 更接近窗口上限时升级提醒的比例 |
+| `advise.tokenWarnThreshold` | 0 | 显式实测输入 token 提醒阈值（如 `300000`）；0 关闭，不代表模型窗口上限，也不拦截请求 |
+| `advise.desktopNotify` | false | 触发提醒时是否异步发送 Windows 桌面气泡通知；失败静默忽略，不影响转发 |
 | `advise.repeatMs` | 120000 | 同客户端会话、同响应模型的提醒间隔；上游切号不重新计时，升级提醒可立即输出 |
 | `preflight.enabled` | false | 可选诊断探针；失败仍转发真实请求，固定 Claude 模型时不探测 |
 | `preflight.minBodyBytes` | 200000 | 只有超过这个字节的请求才探路（小包直接发） |

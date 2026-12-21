@@ -3,6 +3,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -2166,4 +2168,211 @@ test('encrypted history continuation fails over across pools on session_concurre
   await turn3.text();
   assert.equal(gw.requests[3].headers.authorization, 'Bearer sk-good-key');
   assert.equal(gw.requests[3].headers['session-id'], 'encrypted-session-1');
+});
+
+test('native Gemini stream uses geminiFirstEventMs/geminiHeadersMs independently from generic firstEventMs', async (t) => {
+  const gw = await fixture(t, (res, req) => {
+    const timer = setTimeout(() => {
+      if (req.path.includes('streamGenerateContent')) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'slow-gemini-ok' }] }, finishReason: 'STOP' }], modelVersion: 'gemini-example' })}\n\n`);
+      } else {
+        success(res, req.body);
+      }
+    }, 160);
+    res.once('close', () => clearTimeout(timer));
+  }, {
+    upstream: geminiConfig.upstream,
+    gemini: { antigravityStreamViaGenerate: false, streamHeartbeatDelayMs: 35, heartbeatMs: 20, timeoutMs: 2000 },
+    timeout: { firstEventMs: 60, headersMs: 60, geminiFirstEventMs: 600, geminiHeadersMs: 600 },
+    retry: { maxAttempts: 1 },
+  });
+
+  const stats = await gw.stats();
+  assert.equal(stats.config.geminiFirstEventMs, 600);
+  assert.equal(stats.config.geminiHeadersMs, 600);
+  assert.match(gw.output(), /geminiFirstEvent=600ms/);
+
+  const geminiRes = await gw.post({}, geminiOptions);
+  assert.equal(geminiRes.status, 200);
+  assert.equal(geminiRes.headers.get('x-gateway-gemini-mode'), 'stream-keepalive');
+  const frames = geminiFrames(await geminiRes.text());
+  assert.equal(JSON.stringify(frames[0]), '{}');
+  assert.ok(frames.some((f) => f.candidates?.[0]?.content?.parts?.[0]?.text === 'slow-gemini-ok'));
+
+  const openaiRes = await gw.post({ model: MODEL });
+  assert.equal(openaiRes.status, 504);
+  assert.equal(openaiRes.headers.get('x-gateway-error-origin'), 'gateway');
+  await openaiRes.text();
+});
+
+test('native Gemini stream enforces geminiFirstEventMs when upstream stalls beyond it', async (t) => {
+  const gw = await fixture(t, () => {}, {
+    upstream: geminiConfig.upstream,
+    gemini: { antigravityStreamViaGenerate: false, streamHeartbeatDelayMs: 35, heartbeatMs: 20, timeoutMs: 2000 },
+    timeout: { firstEventMs: 3000, headersMs: 3000, geminiFirstEventMs: 110, geminiHeadersMs: 3000 },
+    retry: { maxAttempts: 1 },
+  });
+
+  const res = await gw.post({}, geminiOptions);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('x-gateway-gemini-mode'), 'stream-keepalive');
+  const frames = geminiFrames(await res.text());
+  assert.equal(JSON.stringify(frames[0]), '{}');
+  assert.equal(frames.at(-1).error.code, 504);
+  assert.match(gw.output(), /GATEWAY_FIRST_EVENT_TIMEOUT/);
+  assert.match(gw.output(), /首字超时\(110ms\)/);
+});
+
+test('pre-send TLS handshake reset via proxy retries with full protocol prefill timeout instead of networkRecoveryMs', async (t) => {
+  let httpsRequests = 0;
+  const target = https.createServer({
+    key: fs.readFileSync(path.join(__dirname, 'fixtures/timing-key.pem')),
+    cert: fs.readFileSync(path.join(__dirname, 'fixtures/timing-cert.pem')),
+  }, (req, res) => {
+    req.resume();
+    req.on('end', () => {
+      httpsRequests++;
+      const timer = setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'recovered-after-tls' }] }, finishReason: 'STOP' }], modelVersion: 'gemini-example' })}\n\n`);
+      }, 240);
+      res.once('close', () => clearTimeout(timer));
+    });
+  });
+  const targetPort = await listen(target);
+  t.after(async () => {
+    target.closeAllConnections();
+    await new Promise((resolve) => target.close(resolve));
+  });
+
+  let tunnels = 0;
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => {
+    tunnels++;
+    if (tunnels === 1) {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      // Drop during TLS handshake before any HTTP request bytes are sent.
+      socket.once('data', () => socket.destroy());
+      return;
+    }
+    const upstream = net.connect(targetPort, '127.0.0.1', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      socket.pipe(upstream).pipe(socket);
+    });
+    upstream.on('error', () => socket.destroy());
+    socket.once('close', () => upstream.destroy());
+  });
+  const proxyPort = await listen(proxy);
+  t.after(async () => {
+    proxy.closeAllConnections();
+    await new Promise((resolve) => proxy.close(resolve));
+  });
+
+  const gw = await fixture(t, () => {}, {
+    upstream: {
+      baseUrl: 'https://gemini-tls-test.invalid/v1',
+      proxy: `http://127.0.0.1:${proxyPort}`,
+      insecureTLS: true,
+      apiKeys: geminiConfig.upstream.apiKeys,
+      keyRouting: geminiConfig.upstream.keyRouting,
+    },
+    gemini: { antigravityStreamViaGenerate: false, streamHeartbeatDelayMs: 60, heartbeatMs: 25, timeoutMs: 3000 },
+    retry: { maxAttempts: 6, maxElapsedMs: 120, networkRecoveryMs: 120, networkMaxAttempts: 2, baseDelayMs: 10, maxDelayMs: 10, jitterRatio: 0 },
+    timeout: { firstEventMs: 50, headersMs: 50, geminiFirstEventMs: 1200, geminiHeadersMs: 1200 },
+  });
+
+  const response = await gw.post({}, { ...geminiOptions, signal: AbortSignal.timeout(4000) });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-gateway-gemini-mode'), 'stream-keepalive');
+  const frames = geminiFrames(await response.text());
+  assert.equal(JSON.stringify(frames[0]), '{}');
+  assert.ok(frames.some((f) => f.candidates?.[0]?.content?.parts?.[0]?.text === 'recovered-after-tls'));
+  assert.equal(tunnels, 2);
+  assert.equal(httpsRequests, 1);
+  assert.match(gw.output(), /transportPhase=tls-handshake/);
+  assert.match(gw.output(), /retryBudgetScope=network-recovery/);
+  assert.match(gw.output(), /next=2\/6/);
+  assert.match(gw.output(), /← 流结束 completed.*attempt=2/);
+});
+
+test('pre-send TLS handshake retry still respects networkMaxAttempts and client deadline', async (t) => {
+  let mode = 'drop-all';
+  const target = https.createServer({
+    key: fs.readFileSync(path.join(__dirname, 'fixtures/timing-key.pem')),
+    cert: fs.readFileSync(path.join(__dirname, 'fixtures/timing-cert.pem')),
+  }, (req) => {
+    req.resume();
+    // Hang forever after receiving request so client deadline must cut it off.
+  });
+  const targetPort = await listen(target);
+  t.after(async () => {
+    target.closeAllConnections();
+    await new Promise((resolve) => target.close(resolve));
+  });
+
+  let tunnels = 0;
+  const proxy = http.createServer();
+  proxy.on('connect', (req, socket) => {
+    tunnels++;
+    if (mode === 'drop-all' || tunnels === 1) {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      socket.once('data', () => socket.destroy());
+      return;
+    }
+    const upstream = net.connect(targetPort, '127.0.0.1', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      socket.pipe(upstream).pipe(socket);
+    });
+    upstream.on('error', () => socket.destroy());
+    socket.once('close', () => upstream.destroy());
+  });
+  const proxyPort = await listen(proxy);
+  t.after(async () => {
+    proxy.closeAllConnections();
+    await new Promise((resolve) => proxy.close(resolve));
+  });
+
+  const gw = await fixture(t, () => {}, {
+    upstream: {
+      baseUrl: 'https://tls-limit-test.invalid/v1',
+      proxy: `http://127.0.0.1:${proxyPort}`,
+      insecureTLS: true,
+      apiKeys: geminiConfig.upstream.apiKeys,
+      keyRouting: geminiConfig.upstream.keyRouting,
+    },
+    retry: {
+      maxAttempts: 6,
+      maxElapsedMs: 150,
+      networkRecoveryMs: 150,
+      networkMaxAttempts: 2,
+      anthropicMinAttemptMs: 50,
+      circuitBreaker: { threshold: 10, cooldownMs: 15000 },
+      baseDelayMs: 10,
+      maxDelayMs: 10,
+      jitterRatio: 0,
+    },
+    timeout: { firstEventMs: 3000, headersMs: 3000, anthropicFirstEventMs: 3000, anthropicHeadersMs: 3000 },
+  });
+
+  // 1) Consecutive pre-send TLS resets stop at networkMaxAttempts=2.
+  const failed = await gw.post(claudeRequest, { path: '/v1/messages' });
+  assert.equal(failed.status, 502);
+  await failed.text();
+  assert.equal(tunnels, 2);
+  assert.match(gw.output(), /网络故障尝试次数已用尽/);
+
+  // 2) Pre-send TLS recovery still obeys x-stainless-timeout hard client deadline.
+  tunnels = 0;
+  mode = 'drop-first-then-stall';
+  const started = Date.now();
+  const timedOut = await gw.post({ ...claudeRequest, messages: [{ role: 'user', content: 'deadline-check' }] }, {
+    path: '/v1/messages',
+    headers: { 'x-stainless-timeout': '0.35' },
+  });
+  assert.equal(timedOut.status, 504);
+  assert.equal(timedOut.headers.get('x-should-retry'), 'false');
+  await timedOut.text();
+  assert.equal(tunnels, 2);
+  assert.ok(Date.now() - started < 1200, `expected client deadline to bound recovery, took ${Date.now() - started}ms`);
 });

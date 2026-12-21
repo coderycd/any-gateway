@@ -2,6 +2,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { DEFAULTS, loadConfig } = require('../lib/config');
+const { sessionAdvice } = require('../lib/transform');
+const { notifyDesktop } = require('../lib/notify');
 const R = require('../lib/routing');
 const G = require('../lib/gemini');
 const { buildHeaders } = require('../lib/upstream');
@@ -236,4 +242,67 @@ test('createKeyPools nextFailover visits in-pool, cross-pool, and extra apiKeys 
   tried.add(second.entry.id);
 
   assert.equal(pools.nextFailover(openaiPool, 'gpt-6.1-sol', tried), null);
+});
+
+test('Gemini native timeout config defaults to 600s and validates positive integers', (t) => {
+  assert.equal(DEFAULTS.timeout.geminiHeadersMs, 600000);
+  assert.equal(DEFAULTS.timeout.geminiFirstEventMs, 600000);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'anygw-cfg-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const validPath = path.join(tmp, 'valid.json');
+  fs.writeFileSync(validPath, JSON.stringify({ timeout: { geminiHeadersMs: 240000, geminiFirstEventMs: 180000 } }));
+  const loaded = loadConfig(['--config', validPath]);
+  assert.equal(loaded.timeout.geminiHeadersMs, 240000);
+  assert.equal(loaded.timeout.geminiFirstEventMs, 180000);
+  for (const field of ['geminiHeadersMs', 'geminiFirstEventMs']) {
+    for (const bad of [0, -1, 1.5, '300000']) {
+      const badPath = path.join(tmp, `bad-${field}-${String(bad)}.json`);
+      fs.writeFileSync(badPath, JSON.stringify({ timeout: { [field]: bad } }));
+      assert.throws(() => loadConfig(['--config', badPath]), new RegExp(`timeout\\.${field}`));
+    }
+  }
+});
+
+test('advise tokenWarnThreshold warns on actual upstream tokens without inventing a context window', (t) => {
+  assert.equal(DEFAULTS.advise.tokenWarnThreshold, 0);
+  assert.equal(DEFAULTS.advise.desktopNotify, false);
+
+  const base = { ctxTokens: 312111, ctxSource: 'upstream', contextWindow: 0, usage: {} };
+  assert.equal(sessionAdvice({ ...base, advise: { enabled: true, tokenWarnThreshold: 0 } }), null);
+  assert.equal(sessionAdvice({ ...base, ctxTokens: 299999, advise: { enabled: true, tokenWarnThreshold: 300000 } }), null);
+
+  const adv = sessionAdvice({ ...base, advise: { enabled: true, tokenWarnThreshold: 300000 } });
+  assert.ok(adv);
+  assert.equal(adv.kind, 'token-threshold');
+  assert.equal(adv.hard, false);
+  assert.equal(adv.ctxTokens, 312111);
+  assert.equal(adv.tokenWarnThreshold, 300000);
+  assert.equal(adv.contextWindow, undefined);
+  assert.equal(adv.contextPercent, undefined);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'anygw-adv-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  for (const [field, bad] of [['tokenWarnThreshold', -1], ['tokenWarnThreshold', 1.5], ['desktopNotify', 'true']]) {
+    const p = path.join(tmp, `bad-${field}-${String(bad)}.json`);
+    fs.writeFileSync(p, JSON.stringify({ advise: { [field]: bad } }));
+    assert.throws(() => loadConfig(['--config', p]), new RegExp(`advise\\.${field}`));
+  }
+});
+
+test('notifyDesktop invokes PowerShell with env-passed text on win32 and fails safely', () => {
+  assert.equal(notifyDesktop('t', 'm', { platform: 'linux' }), false);
+  const calls = [];
+  const ok = notifyDesktop('Any Gateway', '312K tokens', {
+    platform: 'win32',
+    spawnFn: (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      return { on() {}, unref() {} };
+    },
+  });
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, 'powershell.exe');
+  assert.equal(calls[0].opts.env.ANY_GATEWAY_NOTIFY_TITLE, 'Any Gateway');
+  assert.equal(calls[0].opts.env.ANY_GATEWAY_NOTIFY_BODY, '312K tokens');
+  assert.equal(notifyDesktop('t', 'm', { platform: 'win32', spawnFn: () => { throw new Error('spawn fail'); } }), false);
 });
