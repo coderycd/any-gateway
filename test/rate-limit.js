@@ -2376,3 +2376,145 @@ test('pre-send TLS handshake retry still respects networkMaxAttempts and client 
   assert.equal(tunnels, 2);
   assert.ok(Date.now() - started < 1200, `expected client deadline to bound recovery, took ${Date.now() - started}ms`);
 });
+
+test('concurrent session_concurrency_limit failovers spread across least-loaded standby keys', async (t) => {
+  const standbyAuths = [];
+  let releaseFirstStandby;
+  const firstStandbyHeld = new Promise((resolve) => { releaseFirstStandby = resolve; });
+  const gw = await fixture(t, (res, req) => {
+    const auth = req.headers.authorization;
+    if (auth === 'Bearer sk-good-key') {
+      return jsonError(res, concurrencyError, 429);
+    }
+    standbyAuths.push(auth);
+    if (standbyAuths.length === 1) {
+      // Hold the first standby attempt open so the concurrent request sees it inflight.
+      const timer = setTimeout(() => {
+        releaseFirstStandby();
+        success(res, req.body);
+      }, 150);
+      t.after(() => clearTimeout(timer));
+      return;
+    }
+    firstStandbyHeld.then(() => {
+      if (!res.destroyed) success(res, req.body);
+    });
+  }, {
+    upstream: {
+      apiKeys: ['sk-bad-key', 'sk-good-key', 'sk-third-key'],
+      keyRouting: { anthropic: [1], openai: [2], antigravity: [3] },
+    },
+    retry: {
+      maxAttempts: 6,
+      sessionConcurrencyCrossPoolFailover: true,
+      sessionConcurrencyRecoveryMs: 4000,
+      sessionConcurrencyMinAttemptMs: 50,
+      baseDelayMs: 20,
+      channelDelayMs: 30,
+      maxDelayMs: 200,
+      jitterRatio: 0,
+    },
+  });
+
+  const p1 = gw.post({ model: MODEL }, { headers: { 'session-id': 'sess-concurrent' } });
+  await delay(15);
+  const p2 = gw.post({ model: MODEL }, { headers: { 'session-id': 'sess-concurrent' } });
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  await Promise.all([r1.text(), r2.text()]);
+  assert.equal(standbyAuths.length, 2);
+  assert.deepEqual(new Set(standbyAuths), new Set(['Bearer sk-bad-key', 'Bearer sk-third-key']));
+});
+
+test('sessionConcurrencyMaxRounds retries across multiple rounds with inter-round slot-release backoff', async (t) => {
+  let mode = 'succeed-round-2';
+  const gw = await fixture(t, (res, req, requests) => {
+    if (mode === 'succeed-round-2' && requests.length >= 4) return success(res, req.body);
+    return jsonError(res, concurrencyError, 429);
+  }, {
+    upstream: {
+      apiKeys: ['sk-bad-key', 'sk-good-key', 'sk-third-key'],
+      keyRouting: { anthropic: [1], openai: [2], antigravity: [3] },
+    },
+    retry: {
+      maxAttempts: 6,
+      rateLimitMaxAttempts: 2,
+      sessionConcurrencyCrossPoolFailover: true,
+      sessionConcurrencyMaxRounds: 3,
+      sessionConcurrencyRecoveryMs: 10000,
+      sessionConcurrencyMinAttemptMs: 50,
+      baseDelayMs: 30,
+      channelDelayMs: 10,
+      maxDelayMs: 500,
+      jitterRatio: 0,
+    },
+  });
+
+  const ok = await gw.post({ model: MODEL }, { headers: { 'session-id': 'sess-rounds' } });
+  assert.equal(ok.status, 200);
+  await ok.text();
+  assert.deepEqual(gw.requests.map((r) => r.headers.authorization), [
+    'Bearer sk-good-key',
+    'Bearer sk-bad-key',
+    'Bearer sk-third-key',
+    'Bearer sk-good-key',
+  ]);
+  assert.ok(gw.requests.every((r) => r.headers['session-id'] === 'sess-rounds'));
+  assert.ok(gw.requests[3].at - gw.requests[2].at >= 75,
+    `expected inter-round slot-release backoff >=75ms, got ${gw.requests[3].at - gw.requests[2].at}ms`);
+  assert.match(gw.output(), /开启新一轮重试/);
+
+  mode = 'always-429';
+  const before = gw.requests.length;
+  const fail = await gw.post({ model: MODEL }, { headers: { 'session-id': 'sess-rounds-fail' } });
+  assert.equal(fail.status, 429);
+  await fail.text();
+  assert.equal(gw.requests.length - before, 9);
+});
+
+test('encryptedContent400MaxRetries retries 400 invalid_encrypted_content verbatim on same key/session without stripping', async (t) => {
+  let mode = 'recover-on-2nd';
+  let phaseHits = 0;
+  const gw = await fixture(t, (res, req) => {
+    phaseHits++;
+    if (mode === 'recover-on-2nd' && phaseHits === 2) return success(res, req.body);
+    return jsonError(res, invalidCipher, 400);
+  }, {
+    upstream: {
+      apiKeys: ['sk-bad-key', 'sk-good-key', 'sk-third-key'],
+      keyRouting: { anthropic: [1], openai: [2], antigravity: [3] },
+    },
+    retry: {
+      maxAttempts: 6,
+      encryptedContent400MaxRetries: 2,
+      baseDelayMs: 20,
+      maxDelayMs: 100,
+      jitterRatio: 0,
+    },
+  });
+
+  const input = encryptedInput();
+  const recovered = await gw.post({ model: MODEL, input }, { headers: { 'session-id': 'sess-enc-drift' } });
+  assert.equal(recovered.status, 200);
+  await recovered.text();
+  assert.equal(gw.requests.length, 2);
+  assert.ok(gw.requests.every((r) => r.headers.authorization === 'Bearer sk-good-key'));
+  assert.ok(gw.requests.every((r) => r.headers['session-id'] === 'sess-enc-drift'));
+  assert.ok(gw.requests.every((r) => JSON.stringify(r.body.input) === JSON.stringify(input)));
+  assert.equal((await gw.stats()).stripRetries, 0);
+  assert.match(gw.output(), /保持原 key\/会话和密文重试/);
+
+  mode = 'always-400';
+  phaseHits = 0;
+  const before = gw.requests.length;
+  const failed = await gw.post({ model: MODEL, input }, { headers: { 'session-id': 'sess-enc-drift' } });
+  assert.equal(failed.status, 400);
+  assert.equal((await failed.json()).error.code, 'invalid_encrypted_content');
+  const slice = gw.requests.slice(before);
+  assert.equal(slice.length, 3);
+  assert.ok(slice.every((r) => r.headers.authorization === 'Bearer sk-good-key'));
+  assert.ok(slice.every((r) => r.headers['session-id'] === 'sess-enc-drift'));
+  assert.ok(slice.every((r) => JSON.stringify(r.body.input) === JSON.stringify(input)));
+  assert.equal((await gw.stats()).stripRetries, 0);
+});

@@ -970,6 +970,8 @@ DNS 或网络不通，同上，优先查代理。
 | `retry.sessionConcurrencyCrossPoolFailover` | false | 仅在命中 `session_concurrency_limit` 时允许本次请求临时跨池借用其他可用 Key（含额外 `apiKeys`），保持原会话不改写默认主 Key 绑定 |
 | `retry.sessionConcurrencyRecoveryMs` | 120000 | 并发失败且有未尝试的备用 Key 时开启一次固定恢复窗口；不续期，受客户端截止时间约束；0 关闭 |
 | `retry.sessionConcurrencyMinAttemptMs` | 30000 | 切到备用 Key 前至少保留的首字等待时间；不足时保留当前上游错误 |
+| `retry.sessionConcurrencyMaxRounds` | 1 | `session_concurrency_limit` 跨池兜底最多轮试几轮可用 Key；>1 时轮间拉长退避等槽位释放，并发请求自动优先选择在途负载最低的备用 Key |
+| `retry.encryptedContent400MaxRetries` | 0 | OpenAI Responses 遇 `400 invalid_encrypted_content` 时保持原 Key/会话且绝不剥离密文的原样重试次数（应对上游多后端偶发路由漂移） |
 | `retry.networkMaxAttempts` | 2 | 网络层故障（DNS/TLS/连接被拒）单独限次，换号救不了网络 |
 | `retry.rotateOnNetworkError` | false | 网络故障是否也换会话 ID |
 | `retry.channelMaxAttempts` | 3 | 本次请求的渠道失败尝试上限；保持原路由时不代表换了多个账号 |

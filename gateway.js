@@ -287,6 +287,17 @@ function isPreSendNetworkFailure(out) {
     PRE_SEND_PHASES.has(out.transport?.transportPhase);
 }
 
+function claimKeyInflight(entry) {
+  if (!entry) return () => {};
+  entry.inflight = (entry.inflight || 0) + 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    entry.inflight = Math.max(0, (entry.inflight || 0) - 1);
+  };
+}
+
 function isTLSFailure(text) {
   return /SSL alert|sslv3 alert|EPROTO|handshake failure|CERT_|UNABLE_TO_VERIFY/i.test(text || '');
 }
@@ -977,6 +988,7 @@ async function proxy(req, res, url) {
   let rotated = false;
   let rotateReason = '';
   let stripUsed = 0;
+  let encrypted400Retries = 0;
   let lastFail = null;
   let upstreamRequestSent = false;
   let networkFails = 0;
@@ -985,7 +997,10 @@ async function proxy(req, res, url) {
   let zombieFails = 0;
   let lastAttemptKeyId = null;
   const triedKeyIds = new Set();
+  let concurrencyRound = 1;
   let failoverCandidate = null;
+  let releaseReservedKey = null;
+  let releaseAttemptKey = null;
   const attemptLog = [];
   const firstEventTimeoutMs = geminiBridge ? cfg.gemini.timeoutMs
     : isAnth ? cfg.timeout.anthropicFirstEventMs
@@ -1107,12 +1122,18 @@ async function proxy(req, res, url) {
       rotated = false;
     }
 
-    // 本轮用哪把 key：命中 session_concurrency_limit 跨池兜底时优先用临时候选，否则按主池策略选择
+    // 本轮用哪把 key：命中 session_concurrency_limit 跨池兜底或原样重试时优先用候选，否则按主池策略选择
     const activeFailover = failoverCandidate;
     failoverCandidate = null;
     const keyPoolForAttempt = activeFailover ? activeFailover.pool : keys;
     const keyEntry = activeFailover ? activeFailover.entry : keys.pick(mkey(modelName), protectedKey?.id);
     const isCrossPoolAttempt = !!(activeFailover && activeFailover.crossPool);
+    if (releaseReservedKey) {
+      releaseAttemptKey = releaseReservedKey;
+      releaseReservedKey = null;
+    } else {
+      releaseAttemptKey = claimKeyInflight(keyEntry);
+    }
     if (activeFailover && keyEntry) {
       keyEntry.uses++;
       keyEntry.lastUsedAt = Date.now();
@@ -1350,12 +1371,15 @@ async function proxy(req, res, url) {
         ...channelInfo(out.headers),
         ...usageFields,
       });
-      pipeStream(res, out, responseContext);
+      const releaseStreamKey = releaseAttemptKey;
+      releaseAttemptKey = null;
+      pipeStream(res, out, { ...responseContext, releaseKey: releaseStreamKey });
       return;
     }
 
     // ---- 非流式完整响应
     if (out.action === 'response') {
+      if (releaseAttemptKey) { releaseAttemptKey(); releaseAttemptKey = null; }
       cancelKeepaliveTimer();
       if (isAnth && adviceSession) retryLatency.observe(usageKeyFor(modelName), out.ttftMs);
       stats.total++;
@@ -1400,6 +1424,7 @@ async function proxy(req, res, url) {
 
     // ---- 客户端已经断开：上游这条也不要了，不重试、不计失败、不换号
     if (out.kind === 'client-closed') {
+      if (releaseAttemptKey) { releaseAttemptKey(); releaseAttemptKey = null; }
       stats.clientClosed++;
       log.info(id, '客户端已断开，本次请求不再重试', {
         attempt: `${attempts}/${maxAttempts}`,
@@ -1409,6 +1434,7 @@ async function proxy(req, res, url) {
       return;
     }
 
+    if (releaseAttemptKey) { releaseAttemptKey(); releaseAttemptKey = null; }
     // ---- 失败：先看能不能走 400 加密块剥离
     lastFail = out;
     if (!isPreSendNetworkFailure(out)) upstreamRequestSent = true;
@@ -1470,6 +1496,45 @@ async function proxy(req, res, url) {
       !!json &&
       (isAnth ? T.looksLikeThinkingError(errText) : T.looksLikeEncryptedError(errText));
     if (encrypted400) {
+      // 上游多后端偶发路由漂移会导致有效密文一时无法解密；若显式配置了原样重试，
+      // 严格保持原 key、原会话且绝不剥离密文，短暂退避后原样重发以等待落回原后端。
+      const maxEncRetries = Number(cfg.retry.encryptedContent400MaxRetries) || 0;
+      const canVerbatimRetry =
+        !isAnth &&
+        maxEncRetries > 0 &&
+        encrypted400Retries < maxEncRetries &&
+        attempts < maxAttempts &&
+        Date.now() < deadlineAt &&
+        retryBudget.remaining() > 0;
+      if (canVerbatimRetry) {
+        const encDelay = backoffMs(encrypted400Retries + 1);
+        if (encDelay < retryBudget.remaining() && Date.now() + encDelay < deadlineAt) {
+          encrypted400Retries++;
+          stats.retries++;
+          const retryEntry = (isCrossPoolAttempt && protectedKey) ? protectedKey : keyEntry;
+          const retryPool = (isCrossPoolAttempt && protectedKey) ? keys : keyPoolForAttempt;
+          if (retryEntry) {
+            failoverCandidate = { pool: retryPool, entry: retryEntry, crossPool: retryEntry === protectedKey ? false : isCrossPoolAttempt };
+            releaseReservedKey = claimKeyInflight(retryEntry);
+          }
+          rotated = false;
+          log.warn(id, '上游拒绝加密历史（疑似路由漂移），保持原 key/会话和密文重试', {
+            ...retryBudget.fields(), ...failureFields(out),
+            model: modelName,
+            key: retryEntry ? retryEntry.label : undefined,
+            session: short(sessionId),
+            retry: `${encrypted400Retries}/${maxEncRetries}`,
+            delayMs: encDelay,
+            preserveRoute: true,
+            strip: false,
+          });
+          if (!await waitForRetry(encDelay, res)) {
+            stats.clientClosed++;
+            return;
+          }
+          continue;
+        }
+      }
       const canStrip =
         cfg.compact.stripEncryptedOn400 &&
         !replacementRoute &&
@@ -1525,9 +1590,17 @@ async function proxy(req, res, url) {
     const canSessionConcurrencyFailover =
       !!out.sessionConcurrencyLimit &&
       cfg.retry.sessionConcurrencyCrossPoolFailover === true;
-    const nextFailover = canSessionConcurrencyFailover
+    const maxConcurrencyRounds = Math.max(1, Number(cfg.retry.sessionConcurrencyMaxRounds) || 1);
+    let nextFailover = canSessionConcurrencyFailover
       ? keyPools.nextFailover(keys, mkey(modelName), triedKeyIds)
       : null;
+    let startingNewConcurrencyRound = false;
+    if (canSessionConcurrencyFailover && !nextFailover && concurrencyRound < maxConcurrencyRounds && retryBudget.remaining() > 0) {
+      concurrencyRound++;
+      triedKeyIds.clear();
+      nextFailover = keyPools.nextFailover(keys, mkey(modelName), triedKeyIds);
+      if (nextFailover) startingNewConcurrencyRound = true;
+    }
     if (nextFailover && retryBudget.noteConcurrencyFailure()) {
       log.warn(id, '渠道并发受限，为备用 Key 开启一次固定恢复窗口', {
         ...retryBudget.fields(), from: keyEntry?.label, to: nextFailover.entry.label,
@@ -1591,19 +1664,23 @@ async function proxy(req, res, url) {
       return;
     }
 
-    const switchingToFreshKey = !!nextFailover;
+    const switchingToFreshKey = !!nextFailover && !startingNewConcurrencyRound;
     const minimumRetryMs = Math.max(minimumRetryMsFor(modelName), nextFailover
       ? Math.min(cfg.retry.sessionConcurrencyMinAttemptMs, firstEventTimeoutMs) : 0);
     const baseBackoff = switchingToFreshKey
       ? Math.min(backoffMs(attempts), cfg.retry.channelDelayMs || 400)
       : channelFail && !keepUnavailableRoute && !preserveRoute && out.retryAfterMs == null
         ? Math.min(backoffMs(attempts), cfg.retry.channelDelayMs || 400)
-        : backoffMs(attempts, out.retryAfterMs);
-    // 渠道并发会话上限时略拉长退避，等待并行请求释放槽位；切到全新备用 Key 时直接短等重试
+        : backoffMs(startingNewConcurrencyRound ? concurrencyRound : attempts, out.retryAfterMs);
+    // 渠道并发会话上限时略拉长退避，等待并行请求释放槽位；同轮切到全新备用 Key 时直接短等重试；
+    // 全部 Key 试完一轮进入新一轮时，随轮次拉长退避（如 2.1s → 4.2s）等待上游槽位释放。
     const concurrencyFloor = out.sessionConcurrencyLimit && !switchingToFreshKey && out.retryAfterMs == null
-      ? Math.min(cfg.retry.maxDelayMs, Math.round(cfg.retry.baseDelayMs * 3))
+      ? Math.min(cfg.retry.maxDelayMs, Math.round(cfg.retry.baseDelayMs * 3 * (startingNewConcurrencyRound ? concurrencyRound - 1 : 1)))
       : 0;
-    const delay = Math.max(baseBackoff, concurrencyFloor, switchingToFreshKey ? 0 : keyCoolingLeft());
+    const candidateCooling = nextFailover
+      ? nextFailover.pool.coolingFor(nextFailover.entry, mkey(modelName))
+      : keyCoolingLeft();
+    const delay = Math.max(baseBackoff, concurrencyFloor, switchingToFreshKey ? 0 : candidateCooling);
     if (Date.now() + delay + minimumRetryMs >= deadlineAt) {
       log.warn(id, '请求剩余时间不足以完成等待和重试，返回本次失败', {
         ...retryBudget.fields(), ...failureFields(out), waitMs: delay, minimumMs: minimumRetryMs, attempts,
@@ -1660,16 +1737,20 @@ async function proxy(req, res, url) {
       });
     }
 
-    // 仅在 session_concurrency_limit 且开启跨池兜底时，按序切到尚未尝试的备用 Key，保持原会话不变。
+    // 仅在 session_concurrency_limit 且开启跨池兜底时，按序切到尚未尝试（且负载最低）的备用 Key，保持原会话不变。
     if (nextFailover) {
       failoverCandidate = nextFailover;
-      log.warn(id, nextFailover.crossPool
-        ? '渠道并发会话受限，临时跨池切换 API Key 重试'
-        : '渠道并发会话受限，切换同池备用 API Key 重试', {
+      releaseReservedKey = claimKeyInflight(nextFailover.entry);
+      log.warn(id, startingNewConcurrencyRound
+        ? '所有候选 Key 均遇渠道并发受限，等待槽位释放后开启新一轮重试'
+        : nextFailover.crossPool
+          ? '渠道并发会话受限，临时跨池切换 API Key 重试'
+          : '渠道并发会话受限，切换同池备用 API Key 重试', {
         from: keyEntry ? keyEntry.label : undefined,
         to: nextFailover.entry.label,
         fromPool: keyProtocol,
         crossPoolFailover: nextFailover.crossPool || undefined,
+        round: maxConcurrencyRounds > 1 ? `${concurrencyRound}/${maxConcurrencyRounds}` : undefined,
         model: modelName,
         session: short(sessionId),
         preserveRoute: preserveRoute || undefined,
@@ -1747,6 +1828,8 @@ async function proxy(req, res, url) {
     { id, attempts, attemptLog, startedAt, summary, sessionId, clientSession, dumpReq, isAnth }
   );
   } finally {
+    if (releaseAttemptKey) { releaseAttemptKey(); releaseAttemptKey = null; }
+    if (releaseReservedKey) { releaseReservedKey(); releaseReservedKey = null; }
     cancelKeepaliveTimer();
     res.removeListener('close', cancelKeepaliveTimer);
   }
@@ -1902,6 +1985,7 @@ function pipeStream(res, out, ctx) {
     if (finished) return;
     const streamEndReason = reason;
     finished = true;
+    if (typeof ctx.releaseKey === 'function') ctx.releaseKey();
     if (idleTimer) clearTimeout(idleTimer);
     if (postTerminalTimer) clearTimeout(postTerminalTimer);
     if (errorGraceTimer) clearTimeout(errorGraceTimer);
@@ -2619,6 +2703,9 @@ function admin(req, res, url) {
         collectMs: cfg.timeout.collectMs,
         auxiliaryMs: cfg.timeout.auxiliaryMs,
         clientGraceMs: cfg.timeout.clientGraceMs,
+        sessionConcurrencyRecoveryMs: cfg.retry.sessionConcurrencyRecoveryMs,
+        sessionConcurrencyMaxRounds: cfg.retry.sessionConcurrencyMaxRounds,
+        encryptedContent400MaxRetries: cfg.retry.encryptedContent400MaxRetries,
         anthropicMinAttemptMs: cfg.retry.anthropicMinAttemptMs,
         anthropicRotateOnUnavailable: cfg.retry.anthropicRotateOnUnavailable,
         modelCooldownMs: modelCooldown.baseMs,
@@ -2928,6 +3015,8 @@ server.listen(cfg.listen.port, cfg.listen.host, () => {
     localProtectionOrigin: 'gateway-config',
     networkRecovery: `${cfg.retry.networkRecoveryMs}ms`,
     sessionConcurrencyRecovery: `${cfg.retry.sessionConcurrencyRecoveryMs}ms`,
+    sessionConcurrencyMaxRounds: cfg.retry.sessionConcurrencyMaxRounds,
+    encryptedContent400MaxRetries: cfg.retry.encryptedContent400MaxRetries,
     preserveEncryptedHistory: cfg.retry.preserveEncryptedHistory,
     firstEvent: `${cfg.timeout.firstEventMs}ms`,
     anthropicFirstEvent: `${cfg.timeout.anthropicFirstEventMs}ms`,

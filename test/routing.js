@@ -306,3 +306,39 @@ test('notifyDesktop invokes PowerShell with env-passed text on win32 and fails s
   assert.equal(calls[0].opts.env.ANY_GATEWAY_NOTIFY_BODY, '312K tokens');
   assert.equal(notifyDesktop('t', 'm', { platform: 'win32', spawnFn: () => { throw new Error('spawn fail'); } }), false);
 });
+
+test('nextFailover prefers least-loaded inflight standby key and retry config validates bounds', (t) => {
+  const pools = createKeyPools(
+    ['key-1', 'key-2', 'key-3'],
+    { anthropic: [1], openai: [2], antigravity: [3] }
+  );
+  const openaiPool = pools.forProtocol('openai');
+  const k1 = pools.forProtocol('anthropic').entries[0];
+  const k2 = openaiPool.entries[0];
+  const k3 = pools.forProtocol('antigravity').entries[0];
+  k1.inflight = 1;
+  k3.inflight = 0;
+
+  const tried = new Set([k2.id]);
+  const pick1 = pools.nextFailover(openaiPool, 'gpt-6.1-sol', tried);
+  assert.equal(pick1.entry.key, 'key-3');
+  tried.add(pick1.entry.id);
+  const pick2 = pools.nextFailover(openaiPool, 'gpt-6.1-sol', tried);
+  assert.equal(pick2.entry.key, 'key-1');
+
+  assert.equal(DEFAULTS.retry.sessionConcurrencyMaxRounds, 1);
+  assert.equal(DEFAULTS.retry.encryptedContent400MaxRetries, 0);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'anygw-retry-cfg-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  for (const [field, bad] of [
+    ['sessionConcurrencyMaxRounds', 0],
+    ['sessionConcurrencyMaxRounds', -1],
+    ['sessionConcurrencyMaxRounds', 1.5],
+    ['encryptedContent400MaxRetries', -1],
+    ['encryptedContent400MaxRetries', 1.5],
+  ]) {
+    const p = path.join(tmp, `bad-${field}-${String(bad)}.json`);
+    fs.writeFileSync(p, JSON.stringify({ retry: { [field]: bad } }));
+    assert.throws(() => loadConfig(['--config', p]), new RegExp(`retry\\.${field}`));
+  }
+});
